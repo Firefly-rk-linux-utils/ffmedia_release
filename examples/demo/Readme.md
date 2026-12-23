@@ -13,18 +13,18 @@
 | --- | --- | --- | --- |
 | `ffmedia.cpp` | C++ | 基于统一参数系统的通用模块图 CLI，构建为 `build/ffmedia` | 否 |
 | `ffmedia.py` | Python | 与 C++ 版使用相同参数和模块图语法，依赖 `ff_pymedia` | 否 |
-| `demo.cpp` | C++ | 通用命令行示例，可动态组合大部分模块 | 否 |
+| `demo.cpp` | C++ | 通用命令行示例，可动态组合全部功能模块（输入、编解码、图像处理、显示、封装、录像、推流、音频）| 否 |
 | `demo_simple.cpp` | C++ | RTSP 多通道匹配、MPP 解码、DRM 显示的最小示例 | 否 |
 | `demo_memory_read.cpp` | C++ | 从应用内存逐帧送入 H.264 数据并解码显示 | 否 |
-| `demo_multi_drmplane.cpp` | C++ | 一个解码源同时显示到多个 DRM plane/window | 是，修改 RTSP 地址 |
-| `demo_multi_window.cpp` | C++ | 同一 DRM plane 上动态切换 1/4/6/9/16 窗口布局 | 是，修改 RTSP 地址 |
+| `demo_multi_drmplane.cpp` | C++ | 一个解码源同时显示到多个 DRM plane/window | 否，传入 RTSP 地址参数 |
+| `demo_multi_window.cpp` | C++ | 同一 DRM plane 上动态切换 1/4/6/9/16 窗口布局 | 否，传入 RTSP 地址参数 |
 | `demo_video_stack.cpp` | C++ | 多路 RTSP 解码、拼接、显示并重新编码为 RTSP | 是，修改地址和常量 |
-| `demo_image_blend.cpp` | C++ | 基于 ModuleImageProcessor 的图像混合：同一视频文件 + 三路视频 + 自定义画面 | 否，传入视频文件路径 |
+| `demo_image_blend.cpp` | C++ | 基于 ModuleImageProcessor 的图像混合/拼接：30Hz 背景线程喂渐变底图，四路视频叠加画布四角 | 否，传入视频文件路径 |
 | `demo_opencv.cpp` | C++/OpenCV | 在 RGA 生产钩子中使用 OpenCV 显示 | 是，修改 RTSP 地址 |
-| `demo_opencv_multi.cpp` | C++/OpenCV | 使用多个外部消费者读取同一路 RGA 输出 | 是，修改 RTSP 地址 |
+| `demo_opencv_multi.cpp` | C++/OpenCV | 使用多个外部消费者读取同一路 RGA 输出 | 否，传入 RTSP 地址参数 |
 | `demo_rgablend.cpp` | C++/OpenCV | OpenCV 生成动态图层，RGA 混合后 DRM 显示 | 是，修改 RTSP 地址 |
-| `demo.py` | Python | Python 版通用管线组合示例 | 否，部分回调路径见兼容说明 |
-| `demo_opencv.py` | Python/OpenCV | Python/OpenCV 独立显示线程和缓冲池交换示例 | 否，当前绑定下需适配旧接口 |
+| `demo.py` | Python | 与 C++ `demo` 结构和行为对应的通用管线示例，含 `--gl`/`--record` 及 OpenCV 显示 | 否 |
+| `demo_opencv.py` | Python/OpenCV | Python/OpenCV 独立显示线程和缓冲池交换示例 | 否 |
 
 `utils.cpp/.hpp` 是 `demo.cpp` 使用的原始图像落盘辅助代码，不单独生成程序。
 
@@ -33,7 +33,7 @@
 
 ```bash
 ./build/ffmedia --help
-LD_LIBRARY_PATH="$PWD/lib" ./bin/ffmedia --help  # 发布 SDK 的预编译程序
+LD_LIBRARY_PATH="$PWD/lib/aarch64-linux-gnu" ./bin/ffmedia --help  # 发布 SDK 的预编译程序
 python3 demo/ffmedia.py --help                    # 安装匹配 wheel 后
 ```
 
@@ -61,7 +61,10 @@ MPP、RGA 和 FDK-AAC 可分别通过 `FFMEDIA_MPP_LIBRARY`、`FFMEDIA_RGA_LIBRA
 
 ## 3. 编译
 
-### 3.1 仅编译基础 C++ Demo
+`DEMO_OPENCV` 默认关闭；以下 3.1 的默认构建不依赖 OpenCV。需要 OpenCV 示例时
+按 3.2 显式开启。
+
+### 3.1 仅编译基础 C++ Demo（默认）
 
 如果只需要通用、DRM、内存输入和 VideoStack 示例：
 
@@ -86,8 +89,7 @@ build/demo_image_blend
 ### 3.2 编译全部 `demo/` C++ 示例
 
 ```bash
-cmake -S . -B build \
-    -DDEMO_OPENCV=ON \
+cmake -S . -B build -DDEMO_OPENCV=ON
 cmake --build build -j$(nproc)
 ```
 
@@ -122,16 +124,23 @@ build/demo_rgablend
 ```text
 输入源
   -> 可选 MPP 解码
-  -> 可选 RGA 缩放/格式转换/旋转
+  -> 可选 RGA 或 ModuleImageProcessor(--gl) 缩放/格式转换/旋转
   +-> 可选 DRM 或 X11 显示
   -> 可选 MPP 编码
   +-> 文件/Mux 输出
+  +-> 分片录像(--record)
   +-> RTSP/RTMP Server
   +-> RTMP Client 推流
   +-> GB28181
 ```
 
-本地文件到达 EOS 后会自动退出。网络流通常使用 `Ctrl+C` 或 `SIGTERM` 停止。
+多实例（`-c N`）各自独立管线，DRM 显示时自动分格布局；
+`ModuleVideoStack` 拼接用法见 6.5 的专用示例 `demo_video_stack`。
+
+本地文件到达 EOS 后会自动退出。网络流通常使用 `Ctrl+C` 或 `SIGTERM` 停止，
+或用 `--duration N` 让程序运行 N 秒后自动停止；多实例时所有输入源并发停止。
+
+运行 `./demo --help` 可查看包含示例命令的完整选项说明。
 
 ### 4.2 输入和图像处理参数
 
@@ -145,6 +154,8 @@ build/demo_rgablend
 | `--dec_disabled` | 禁用自动视频解码，常用于转封装或直接转发编码流。 | 见转封装示例 |
 | `-l, --loop` | 循环读取本地媒体文件。 | `-l` |
 | `-c, --count N` | 创建 N 份实例，DRM 显示时自动分格布局。 | `-c 4` |
+| `--gl` | 用 `ModuleImageProcessor`（EGL/GLES）代替 RGA 完成缩放、格式转换和旋转。需要 OpenGL 支持。 | `--gl -b NV12` |
+| `--duration N` | 运行 N 秒后自动停止（不限时则等到 EOS 或 Ctrl+C），便于快速体验与脚本化测试。 | `--duration 10` |
 
 `-r` 支持：
 
@@ -192,6 +203,9 @@ Wayland 窗口的位置由 compositor 管理，`setWindowRect()` 的 `x/y` 参�
 | `-e, --encodetype h264|h265|mjpeg` | 启用 MPP 编码。参数字符串包含 `264`、`265` 或 `jpeg` 即可。 |
 | `-f, --file PATH` | 将输入源模块的原始输出直接 dump 到文件，位于解码和处理之前。 |
 | `-m, --enmux URI` | 将当前管线最后一个模块写入文件、管道或网络 URI。 |
+| `--record PATTERN` | 启用 `ModuleRecorder` 分片录像，路径模式可含一个 `printf` 整数占位符；未启用编码时记录原始数据，建议配合 `-e`。需要 FFmpeg 支持。 |
+| `--record_segtime MS` | 按时间自动分片，毫秒。 | 
+| `--record_keep N` | 只保留最近 N 个已关闭分片，0 表示不删除。 |
 | `--port PORT` | 启动内置 RTSP/RTMP Server。当前代码没有 `-p` 短选项。 |
 | `--push_type rtsp|rtmp` | 配合 `--port` 选择内置服务类型，默认 RTSP。 |
 | `--push_path PATH` | 内置服务路径，默认按实例生成 `/live/N`。 |
@@ -200,8 +214,9 @@ Wayland 窗口的位置由 compositor 管理，`setWindowRect()` 的 `x/y` 参�
 
 `-f` 与 `-m` 的区别：
 
-- `-f` 通过源模块生产钩子直接 dump 输入数据，不经过解码、RGA 或编码。
+- `-f` 通过源模块外部消费者直接 dump 输入数据，不经过解码、RGA 或编码。
 - `-m` 在当前管线末端添加 Writer/Muxer，保存处理后的数据。
+- `--record` 与 `-m` 类似，但由 `ModuleRecorder` 按时间分片、维护索引并执行保留策略。
 
 ### 4.5 FFmpeg 参数
 
@@ -521,6 +536,55 @@ Camera 编码为 H.265，同时采集 ALSA 音频并编码 AAC，最后封装 MP
     -m output.mp4
 ```
 
+### 5.17 分片录像
+
+编码 H.264 并按 10 秒分片，只保留最近 6 个分片；索引默认写在
+`clip_%04u.mp4.ffrec`：
+
+```bash
+./build/demo 'rtsp://user:password@host/path' \
+    -e h264 \
+    --record clip_%04u.mp4 \
+    --record_segtime 10000 \
+    --record_keep 6
+```
+
+`--record` 与 `-m` 可以同时使用。
+
+### 5.18 GPU 图像处理
+
+用 `ModuleImageProcessor`（EGL/OpenGL ES）代替 RGA 完成缩放和格式转换：
+
+```bash
+./build/demo input.mp4 \
+    --gl \
+    -o 320x240 \
+    -b NV12 \
+    -e h264 \
+    -m small.mp4
+```
+
+### 5.19 GB28181 注册推流
+
+将编码输出注册到国标 SIP 平台并推流。realm 未指定时默认使用服务器 ID；
+平台开启 Digest 鉴权时传入用户名和密码：
+
+```bash
+./build/demo input.mp4 \
+    -e h264 \
+    --gb28181_user_id 34020000001320000001 \
+    --gb28181_server_id 34020000002000000001 \
+    --gb28181_server_ip 192.168.1.30 \
+    --gb28181_server_port 5060 \
+    --gb28181_server_realm 3402000000 \
+    --gb28181_username 34020000001320000001 \
+    --gb28181_password 12345678 \
+    --sync=video
+```
+
+`ffmedia` 命令行工具的对应用法见 [`ffmedia` 使用介绍](ffmedia.md) 的 GB28181 一节
+（`gb:server{...;realm=...}` 与 `gb:authentication{username=...;password=...}`）。
+
 ## 6. 专用 C++ 示例
 
 ### 6.1 `demo_simple`
@@ -578,11 +642,11 @@ H.264 Annex-B 文件
 - `setPlaneRect()` 与 `setWindowRect()`。
 - 运行时调用 `move()` 移动窗口。
 
-运行前修改 `demo/demo_multi_drmplane.cpp` 中硬编码的 RTSP 地址：
+运行时通过参数传入 RTSP 地址（缺省使用 `rtsp://192.168.1.10:554/av_stream`）：
 
 ```bash
 cmake --build build --target demo_multi_drmplane -j$(nproc)
-./build/demo_multi_drmplane
+./build/demo_multi_drmplane 'rtsp://user:password@192.168.1.10:554/av_stream'
 ```
 
 程序会先移动第四个显示窗口一段时间，然后等待 Enter 退出。实际 plane 数量、格式和 zpos
@@ -590,11 +654,11 @@ cmake --build build --target demo_multi_drmplane -j$(nproc)
 
 ### 6.4 `demo_multi_window`
 
-该示例在同一个 `DrmDisplayPlane` 上创建 16 个窗口，所有窗口显示同一解码流。运行前修改
-`demo/demo_multi_window.cpp` 中的 RTSP 地址。
+该示例在同一个 `DrmDisplayPlane` 上创建 16 个窗口，所有窗口显示同一解码流。RTSP 地址
+通过参数传入（缺省使用 `rtsp://192.168.1.10:554/av_stream`）：
 
 ```bash
-./build/demo_multi_window
+./build/demo_multi_window 'rtsp://user:password@192.168.1.10:554/av_stream'
 ```
 
 运行时按键：
@@ -675,10 +739,10 @@ RGA output +-> external_test1 -> OpenCV window 1
 ```
 
 每个外部消费者拥有独立的输入队列和工作线程，更适合演示一份 Buffer 向多个业务分支扇出。
-运行前修改 `demo/demo_opencv_multi.cpp` 中的 RTSP 地址：
+RTSP 地址通过参数传入（缺省使用 `rtsp://192.168.1.10:554/av_stream`）：
 
 ```bash
-./build/demo_opencv_multi
+./build/demo_opencv_multi 'rtsp://user:password@192.168.1.10:554/av_stream'
 ```
 
 按 Enter 停止。
@@ -703,23 +767,23 @@ RTSP -> Decoder -> RGA blend -> DRM Display
 
 ### 6.9 `demo_image_blend`
 
-该示例使用 `ModuleImageProcessor` 将同一路视频文件、三路视频和一路自定义画面混合到
-同一输出画布：
+参考 `multi_video_detect_track_demo.cpp` 的背景驱动方式：一路视频扇出到四路解码，
+叠加在画布四角；渐变背景图由独立线程按 30Hz 喂给主通道，驱动整块画布合成输出。
 
 ```text
-             +-> Decoder 0 -> main (channel 0) ----+
-             +-> Decoder 1 -> blend (channel 1) ---+
-FileReader --+-> Decoder 2 -> blend (channel 2) ---+-> ModuleImageProcessor -> DRM Display
-             +-> Decoder 3 -> blend (channel 3) ---+                        +-> MPP Encoder -> RTSP Server
-AppSource 自定义 RGBA 画面 -> blend (channel 4) +
+视频文件 --+-> Decoder 0 -> blend (channel 1, 左上) --+
+           +-> Decoder 1 -> blend (channel 2, 右上) --+
+           +-> Decoder 2 -> blend (channel 3, 左下) --+-> ModuleImageProcessor -> DRM Display
+           +-> Decoder 3 -> blend (channel 4, 右下) --+
+渐变背景图(独立线程按 30Hz 喂主通道 0) -------------+
 ```
 
-- 主视频铺满整个 1920×1080 输出。
-- 三路视频分别混合到左上、右上、左下三个 480×270 子窗口。
-- 自定义 RGBA32 渐变画面混合到右下子窗口，使用 straight alpha 半透明叠加。
-- 单个 `ModuleFileReader`（循环播放）扇出到四个 `ModuleMppDec`，四路解码播放同一文件。
-- `ModuleImageProcessor` 的 `blend` 参数通过 `setParameter()` 动态添加辅助输入通道，
-  `connectProducer()` 按连接顺序将各生产者映射到 main / blend 通道。
+- `ModuleImageProcessor` 只在主输入（通道 0）到达时渲染一帧，背景线程的 30Hz
+  节拍就是整块画布的输出节拍；四路解码视频经 `setMediaBufferProduceHooker()`
+  注入 blend 通道 1..4，处理器为每个通道缓存最新一帧，不走 `connectProducer()`。
+- 四个 480x270 子窗口分布在 1920x1080 画布四角，其余区域为生成的渐变背景。
+- 每路解码各用一个 `Synchronize` 按视频时钟节拍读取，防止文件全速回灌。
+- 退出时打印背景喂图帧数与四路注入帧数，便于确认 30Hz 节拍与各通道流量。
 
 运行：
 
@@ -749,17 +813,19 @@ export PYTHONPATH="$PWD/build:$PYTHONPATH"
 python3 -c 'import ff_pymedia; print(ff_pymedia)'
 ```
 
-发布 SDK 不包含 Python 扩展源码，应安装 `python/` 目录中与解释器 ABI 匹配的 wheel：
+发布 SDK 不包含 Python 扩展源码，应安装 `python/` 目录中与解释器 ABI 匹配的 wheel。
+先用 `ls python/` 查看实际版本号，再按解释器版本选择（shell 通配符可避免写死版本）：
 
 ```bash
 python3 --version
-python3 -m pip install python/ff_pymedia-2.6.0-cp310-cp310-linux_aarch64.whl
-# Python 3.11 使用 ff_pymedia-2.6.0-cp311-cp311-linux_aarch64.whl
-python3 -c 'import ff_pymedia; print(ff_pymedia.__file__)'
+ls python/
+python3 -m pip install python/ff_pymedia-*-cp310-cp310-linux_aarch64.whl
+# Python 3.11 使用 python/ff_pymedia-*-cp311-cp311-linux_aarch64.whl
+python3 -c 'import ff_pymedia; print(ff_pymedia.__file__, ff_pymedia.__version__)'
 ```
 
-扩展文件名包含 Python ABI，例如 `ff_pymedia.cpython-38-aarch64-linux-gnu.so`。运行 Python
-版本必须与构建时使用的版本兼容。
+发布包随附的 wheel 为 cp310/cp311 两个 ABI；扩展文件名中的 `cpXY` 必须与
+`python3 --version` 匹配。
 
 Python 示例还需要：
 
@@ -771,93 +837,81 @@ python3 -m pip install opencv-python  # 使用 OpenCV 显示时
 在没有桌面环境的嵌入式系统上，可使用发行版提供的 OpenCV Python 包，或跳过 OpenCV
 显示路径。
 
-### 7.2 Python 数值枚举
+### 7.2 Python 枚举参数
 
-Python CLI 将部分枚举直接定义为整数：
+`demo.py` 的枚举参数优先使用名称字符串，同时兼容旧版数值形式：
 
-| 参数 | 值 |
-| --- | --- |
-| `--rtsp_transport` | `0=UDP`，`1=TCP`，`2=Multicast` |
-| `-e, --encodetype` | `-1=禁用`，`0=H.264`，`1=H.265`，`2=MJPEG` |
-| `-r, --rotate` | `0=无`，`1=90°`，`2=180°`，`3=270°`，`4=垂直镜像`，`5=水平镜像` |
-| `-s, --sync` | `-1=禁用`，`0=视频时钟`，`1=音频时钟`，`2=绝对时钟` |
-| `--push_type` | `0=RTSP`，非 `0=RTMP` |
-
-注意：Python 的旋转值是 `RgaRotate` 枚举序号，与 C++ `demo` 使用的角度参数不同。
+| 参数 | 名称形式 | 兼容数值 |
+| --- | --- | --- |
+| `--rtsp-transport` | `udp` / `tcp` / `multicast` | `0` / `1` / `2` |
+| `-e, --encodetype` | `h264` / `h265` / `mjpeg`，不写则禁用编码 | `0` / `1` / `2` |
+| `--push-type` | `rtsp` / `rtmp` | `0` / `1` |
+| `-r, --rotate` | 与 C++ `demo` 一致：`0` 无，`1` 垂直镜像，`2` 水平镜像，`90/180/270` 旋转角度 | — |
+| `-s, --sync` | `-1` 禁用，`0` 视频时钟，`1` 音频时钟，`2` 绝对时钟 | — |
 
 ### 7.3 `demo.py`
 
-基本语法：
+`demo.py` 与 C++ `demo` 保持相同的结构和行为：模块覆盖一致（不含推理与
+拼接），处理链/输出分支的划分一一对应，并同步了 C++ 版的关键修复
+（共享同步时钟、输出分支不依赖 `-e`、`--gl` 输出 64 字节对齐、所有输入源
+并发停止）。差异只有两处：`-c` 在 Python 版表示 OpenCV 窗口数（多实例用
+`--count`），以及 Python 版独有 `--cvdisplay` OpenCV 显示。
+
+基本语法（输入源可写成位置参数，与 C++ 一致；也兼容旧版 `-i`）：
 
 ```bash
-python3 demo/demo.py -i <输入源> [选项]
+python3 demo/demo.py input.mp4 -d 0
+python3 demo/demo.py -i input.mp4 -d 0
 ```
-
-输入源必须使用 `-i/--input_source`，不能像 C++ `demo` 一样直接写成位置参数。
 
 常用示例：
 
-以下 OpenCV 命令展示参数用法，但需要先按 7.4 节适配当前回调接口；其余命令不依赖旧
-回调接口。
-
 ```bash
 # 本地文件 DRM 显示
-python3 demo/demo.py -i input.mp4 -d 0
+python3 demo/demo.py input.mp4 -d 0
 
 # RTSP TCP 拉流、缩放、旋转 90°并 DRM 显示
-python3 demo/demo.py \
-    -i 'rtsp://host/path' \
-    --rtsp_transport 1 \
+python3 demo/demo.py 'rtsp://host/path' \
+    --rtsp-transport tcp \
     -o 1280x720 \
-    -r 1 \
+    -r 90 \
     -d 0 \
     -s 0
 
-# 转换为 BGR24，打开两个 OpenCV 窗口
-python3 demo/demo.py \
-    -i input.mp4 \
-    -b BGR24 \
-    -c 2
-
 # 编码 H.264 并保存 MP4
-python3 demo/demo.py \
-    -i input.mp4 \
-    -e 0 \
-    -m output.mp4
+python3 demo/demo.py input.mp4 -e h264 -m output.mp4
+
+# 不编码直接转发：拉流并把解码后的 RAW NV12 写入文件
+python3 demo/demo.py 'rtsp://host/path' -m out.nv12
+
+# 分片录像（ModuleRecorder）
+python3 demo/demo.py 'rtsp://host/path' -e h264 \
+    --record clip_%04u.mp4 --record-segtime 10000 --record-keep 6
+
+# GPU 图像处理（ModuleImageProcessor）
+python3 demo/demo.py input.mp4 --gl -o 320x240 -b NV12 -e h264 -m small.mp4
 
 # 使用 FFmpeg Mux 推送 RTSP
-python3 demo/demo.py \
-    -i input.mp4 \
-    -e 0 \
-    --use_ffmpeg_mux rtsp \
-    -m 'rtsp://server:8554/live/test'
+python3 demo/demo.py input.mp4 -e h264 \
+    --use-ffmpeg-mux rtsp -m 'rtsp://server:8554/live/test'
+
+# 转换为 BGR24，打开两个 OpenCV 窗口（Python 版独有，需要 numpy/opencv）
+python3 demo/demo.py input.mp4 -b BGR24 -c 2
 ```
 
-`demo.py` 启动后会停在 `input("wait...")`，按 Enter 才会执行停止和资源回收。
-
-Python `argparse` 中 `--audio` 和 `-x/--x11display` 当前使用 `type=bool`，启用时需要显式
-提供非空值，例如：
-
-```bash
-python3 demo/demo.py -i input.mp4 -x True
-python3 demo/demo.py -i input.mp4 --audio True --aplay plughw:3,0 -d 0
-```
-
-不要传 `False` 试图关闭，因为 Python 的 `bool("False")` 仍为 `True`；不写该参数即可关闭。
+本地文件 EOS 自动退出；网络流用 `Ctrl+C` 停止，也可用 `--duration N`
+限定运行秒数。`--audio`、`-x` 为开关型参数，直接书写即可。运行
+`python3 demo.py --help` 可查看包含示例命令的完整选项说明。
 
 ### 7.4 Python 回调兼容说明
 
-当前 `module/pymodule.cpp` 已提供 `addExternalConsumer(name, callback)`，但仓库中的 Python
-示例仍有少量旧绑定调用：
+`demo.py` 已使用当前绑定的 `addExternalConsumer(name, callback)` 形态
+（`--save_file` 源 dump 与 `--cvdisplay` OpenCV 显示均按三参数回调实现），
+无需额外适配。`demo_opencv.py` 同样已迁移到当前接口
+（`addExternalConsumer` 三参数回调 + 直接构造 `ModuleAlsaPlayBack`），
+可直接运行。
 
-- `demo.py` 的 `--save_file` 路径调用旧的 `setOutputDataCallback()`。
-- `demo.py` 的 OpenCV 路径按旧的三参数形式调用 `addExternalConsumer()`。
-- `demo_opencv.py` 使用旧的 `setOutputDataCallback()` 和 `setAlsaDevice()`。
-
-这些方法或调用形式不在当前绑定中。使用当前源码重新构建 `ff_pymedia` 时，相关路径需要
-迁移到当前接口；DRM、X11、编解码、Mux 等不经过这些旧回调的路径不受该问题影响。
-
-建议的新外部消费者形态为：
+当前的外部消费者形态为：
 
 ```python
 def on_buffer(module_name, queue_size, buffer):
@@ -954,7 +1008,7 @@ python3 -c 'import ff_pymedia'
 
 ```bash
 ls python/ff_pymedia-*.whl
-python3 -m pip install --force-reinstall python/ff_pymedia-2.6.0-cp310-cp310-linux_aarch64.whl
+python3 -m pip install --force-reinstall python/ff_pymedia-*-cp310-cp310-linux_aarch64.whl
 ```
 
 若仍失败，检查 Python ABI、CPU 架构以及扩展所依赖的动态库。
@@ -969,6 +1023,9 @@ python3 -m pip install --force-reinstall python/ff_pymedia-2.6.0-cp310-cp310-lin
 4. `demo_opencv_multi.cpp`：理解一个生产者向多个外部消费者扇出。
 5. `demo_multi_window.cpp`：理解 DRM plane 与 window 的关系。
 6. `demo_video_stack.cpp`：理解多路输入聚合和一份输出连接多个下游。
+
+RKNN 推理（YOLOv5 检测与跟踪）示例位于 `inference_examples/`，
+构建与运行说明见 [inference README](../inference_examples/README.md)。
 
 更多接口和核心机制说明：
 

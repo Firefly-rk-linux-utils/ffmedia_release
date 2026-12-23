@@ -57,6 +57,25 @@ public:
      * @return {int} 成功返回 0，失败返回负数。
      */
     int init() override;
+
+    /**
+     * @description: 设置 RTP 包队列长度（环形队列槽位数）。一帧最多打包 (queue_len - 1) 个
+     *               RTP 包，超大帧（如 6MB）需要更大的队列，否则会截断丢包。
+     * @param {int} video_queue_len   视频 RTP 队列长度，默认 4000，最小 8，最大 65535，越界自动钳位。
+     * @param {int} audio_queue_len   音频 RTP 队列长度，默认 80，最小 8，最大 65535，越界自动钳位。
+     * @return {int}                  成功返回 0，失败返回负数。初始化前调用保存配置并在 init() 时
+     *                                生效；初始化后调用立即重建队列（重建瞬间客户端可能丢包）。
+     */
+    int setRtpQueueLen(int video_queue_len, int audio_queue_len);
+
+    /**
+     * @description: 获取当前生效的 RTP 包队列长度，与参数 "rtp/video-queue-len"、
+     *               "rtp/audio-queue-len" 一致。
+     * @param {int} &video_queue_len  输出视频 RTP 队列长度。
+     * @param {int} &audio_queue_len  输出音频 RTP 队列长度。
+     * @return {int}                  成功返回 0，失败返回负数。
+     */
+    int getRtpQueueLen(int& video_queue_len, int& audio_queue_len) const;
 };
 
 typedef ModuleRtspServer ModuleRtspServerVideoTrack;

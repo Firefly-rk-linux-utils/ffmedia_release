@@ -1,13 +1,13 @@
-FFMedia SDK version: 2.6.2
+FFMedia SDK version: 2.6.3
 Module ABI version: 1
 libstdc++ C++11 ABI: 1
 SONAME: libff_media.so.1
 C++ standard: C++17
 Architecture: AArch64
 Build type: Release
-Source version: v2.6.2
-Source commit: be0cbfb59aed4df7d334cfd3fa372f81a4b5e5c6
-Source describe: v2.6.2
+Source version: v2.6.3
+Source commit: 9f99fea5e3c8956ded800e4378f5f25d6075cb60
+Source describe: v2.6.3
 Source state: dirty
 Release mode: development
 Publishable final release: no
@@ -21,11 +21,14 @@ Required GLIBC: GLIBC_2.29
 Required GLIBCXX: GLIBCXX_3.4.26
 Required CXXABI: CXXABI_1.3.11
 Runtime libraries: libdrm.so.2,libpthread.so.0,libresolv.so.2,libdl.so.2,libstdc++.so.6,libm.so.6,libgcc_s.so.1,libc.so.6,ld-linux-aarch64.so.1
-Library: libff_media.so.2.6.2
-Library Build ID: 74abdad54b81bcb8d2c1bc5f10fba0d36f175664
-Library SHA256: 85d85b796796ea1c951daaf609ae22e652aa689167537bbf1bf32f09b5b0903f
+Library: libff_media.so.2.6.3
+Library Build ID: 5450a99aa7e4df09d7383f7d0bf74be65aa132ee
+Library SHA256: cd8da616dc83c5b2ff09cfd7c59771b6f18b417be163fdf26326b857bdfc3f5c
 CLI: bin/ffmedia
-CLI Build ID: 69950696e1eee128f4419d2e35e6057a72804b1f
-CLI SHA256: f6b0c374ce155e9ca876f52fb5fb19a96fbba72a8dd9836cf8f3875ef0929748
-Python wheels: ff_pymedia-2.6.2-cp310-cp310-linux_aarch64.whl,ff_pymedia-2.6.2-cp311-cp311-linux_aarch64.whl
+CLI Build ID: 3ec69bb8efe6565cb84d82c201fc3453784b0939
+CLI SHA256: 7fd597bfa07e286fbfe9f108af2d89e3bb1f5c8b59085189ac0f3dd4f9eff32d
+Demo CLI: bin/demo
+Demo CLI Build ID: 1aaf963297f17eaaf2f7e6ce2de9420da1497d86
+Demo CLI SHA256: f939aa26e312383fe68586940eadfabe397117a0c27e4bc82480f69cd66270b9
+Python wheels: ff_pymedia-2.6.3-cp310-cp310-linux_aarch64.whl,ff_pymedia-2.6.3-cp311-cp311-linux_aarch64.whl
 Artifact validation: passed

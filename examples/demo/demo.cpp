@@ -1,1168 +1,1424 @@
-#include <stdio.h>
-#include <stdarg.h>
-#include <stdlib.h>
-#include <sys/stat.h>
+/*
+ * FFMedia 通用管线示例。
+ *
+ * 本示例按命令行动态组合 FFMedia 模块, 展示各模块的标准用法:
+ *
+ *   输入(vi):   ModuleCam / ModuleFileReader / ModuleRtspClient /
+ *               ModuleRtmpClient(拉流) / ModuleFFmpegDemux / ModuleAlsaCapture
+ *   处理(vp):   ModuleMppDec / ModuleRga 或 ModuleImageProcessor(--gl) /
+ *               ModuleMppEnc / ModuleAacDec / ModuleAacEnc
+ *   输出(vo):   ModuleDrmDisplay / ModuleRendererVideo / ModuleFileWriter /
+ *               ModuleFFmpegMux / ModuleRecorder(--record) /
+ *               ModuleRtspServer / ModuleRtmpServer / ModuleRtmpClient(推流) /
+ *               ModuleGB28181Client / ModuleAlsaPlayBack
+ *
+ * 典型管线:
+ *
+ *   输入源 -> [ModuleMppDec] -> [ModuleRga / ModuleImageProcessor]
+ *         +-> [ModuleDrmDisplay / ModuleRendererVideo]          (RAW 显示)
+ *         -> [ModuleMppEnc] -> 文件 / FFmpeg封装 / 分片录像 /
+ *                             RTSP / RTMP 服务 / RTMP 推流 / GB28181
+ *
+ *   ALSA 采集 -> ModuleAacEnc ----------------------------------^ (音频)
+ *   输入源音频 -> ModuleAacDec -> ModuleAlsaPlayBack               (音频回放)
+ *
+ * -c N 会创建 N 套独立管线并分格显示。
+ *
+ * Usage: ./demo <input source> [options]
+ */
+
 #include <getopt.h>
-#include <math.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <csignal>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "utils.hpp"
+
+#include "base/ff_log.h"
 #include "module/base_config.h"
+#include "module/module_media.hpp"
+
 #include "module/vi/module_cam.hpp"
+#include "module/vi/module_fileReader.hpp"
 #include "module/vi/module_rtspClient.hpp"
 #include "module/vi/module_rtmpClient.hpp"
-#include "module/vi/module_fileReader.hpp"
-#include "module/vp/module_rga.hpp"
 #include "module/vp/module_mppdec.hpp"
 #include "module/vp/module_mppenc.hpp"
-#include "module/vo/module_fileWriter.hpp"
+#include "module/vp/module_rga.hpp"
 #include "module/vo/module_drmDisplay.hpp"
-#include "module/vo/module_rtspServer.hpp"
-#include "module/vo/module_rtmpServer.hpp"
+#include "module/vo/module_fileWriter.hpp"
 #include "module/vo/module_gb28181Client.hpp"
+#include "module/vo/module_rtmpServer.hpp"
+#include "module/vo/module_rtspServer.hpp"
 
 #if OPENGL_SUPPORT
+#include "module/vp/module_imageProcessor.hpp"
 #include "module/vo/module_rendererVideo.hpp"
 #endif
 
 #if AUDIO_SUPPORT
+#include "module/vi/module_alsaCapture.hpp"
 #include "module/vp/module_aacdec.hpp"
 #include "module/vp/module_aacenc.hpp"
-#include "module/vi/module_alsaCapture.hpp"
 #include "module/vo/module_alsaPlayBack.hpp"
 #endif
 
 #if FFMPEG_SUPPORT
 #include "module/vi/module_ffmpegDemux.hpp"
 #include "module/vo/module_ffmpegMux.hpp"
+#include "module/vo/module_recorder.hpp"
 #endif
 
-struct timeval curr_time;
-struct timeval start_time;
-
-unsigned long curr, start;
 using namespace std;
 using namespace FFMedia;
 
-#define USE_COMMON_SOURCE false
-shared_ptr<ModuleMedia> common_source_module;
+/* =========================================================================
+ * 1. 命令行配置
+ * ========================================================================= */
 
-typedef struct _demo_config {
-    int drm_display_plane_id = 0;
-    int drm_display_conn_id = 0;
-    int drm_display_plane_zpos = 0xFF;
-    char dump_filename[256] = "";
-    char output_filename[256] = "";
-#if FFMPEG_SUPPORT
-    char ffmpeg_informat[64] = "";
-    char ffmpeg_outformat[64] = "";
-#endif
-    char aplay[64] = "";
-    char arecord[64] = "";
-    char input_source[256] = "";
-    char push_path[256] = "";
-    char rtmp_url[256] = "";
-    char gb28181_user_id[64] = "";
-    char gb28181_server_id[64] = "";
-    char gb28181_server_ip[64] = "";
-    int gb28181_server_port = 5060;
-    RgaRotate rotate = RGA_ROTATE_NONE;
+/* 无短选项形式的选项统一使用这里分配的值, 每个 case 无需再借助
+ * getopt 内部状态区分同名选项。 */
+enum LongOption {
+    OPT_HELP = 1000,
+    OPT_CONNECTOR,
+    OPT_PORT,
+    OPT_PUSH_TYPE,
+    OPT_PUSH_PATH,
+    OPT_RTMP_URL,
+    OPT_RTSP_TRANSPORT,
+    OPT_AUDIO,
+    OPT_APLAY,
+    OPT_ARECORD,
+    OPT_DEC_DISABLED,
+    OPT_GL,
+    OPT_DURATION,
+    OPT_RECORD,
+    OPT_RECORD_SEGTIME,
+    OPT_RECORD_KEEP,
+    OPT_USE_FFMPEG_DEMUX,
+    OPT_USE_FFMPEG_MUX,
+    OPT_GB28181_USER_ID,
+    OPT_GB28181_SERVER_ID,
+    OPT_GB28181_SERVER_IP,
+    OPT_GB28181_SERVER_PORT,
+    OPT_GB28181_SERVER_REALM,
+    OPT_GB28181_USERNAME,
+    OPT_GB28181_PASSWORD,
+};
+
+struct DemoConfig {
+    /* 输入 */
+    string input_source;
+    ImagePara input_para;               /* -i/-a: 输入尺寸和格式 */
+    ImagePara output_para;              /* -o/-b: 处理后尺寸和格式 */
+    bool loop = false;                  /* -l: 循环读取文件 */
+    int instance_count = 1;             /* -c: 实例数量 */
+    bool dec_enabled = true;            /* --dec_disabled: 跳过解码(转封装) */
+    RgaRotate rotate = RGA_ROTATE_NONE; /* -r: 旋转/镜像 */
+    int duration_sec = 0;               /* --duration: 运行秒数, 0 表示不限 */
+
+    /* 处理 */
+    bool use_gpu = false; /* --gl: 用 ModuleImageProcessor 代替 RGA */
+
+    /* 显示 */
+    bool drm_display = false;    /* -d: DRM 显示 */
+    int drm_plane_id = 0;
+    int drm_conn_id = 0;         /* --connector */
+    int drm_zpos = 0xFF;         /* -z */
+    bool window_display = false; /* -x: 窗口(OpenGL)显示 */
+
+    /* 编码与文件输出 */
+    bool enc_enabled = false;  /* -e: MPP 编码 */
     EncodeType encode_type = ENCODE_TYPE_H264;
-    ImagePara input_image_para = {0, 0, 0, 0, 0};
-    ImagePara output_image_para = {0, 0, 0, 0, 0};
-    int push_port = -1;
-    int push_type = 0;
-    int sync_opt = 0;
+    string output_filename;    /* -m: 输出文件 */
+#if FFMPEG_SUPPORT
+    bool ffmpeg_demux = false; /* --use_ffmpeg_demux */
+    bool ffmpeg_mux = false;   /* --use_ffmpeg_mux */
+    string ffmpeg_in_format;
+    string ffmpeg_out_format;
+    string record_pattern;          /* --record: 分片录像路径模式 */
+    uint64_t record_segtime_ms = 0; /* --record_segtime */
+    uint32_t record_keep = 0;       /* --record_keep */
+#endif
+
+    /* 推流 */
+    bool push_enabled = false; /* --port: 内置推流服务 */
+    int push_port = 0;
+    bool push_rtmp = false;    /* --push_type rtmp */
+    string push_path;          /* --push_path */
+    string rtmp_url;           /* --rtmp_url: 推送到已有 RTMP 服务 */
+
+    /* 网络输入 */
     RTSP_STREAM_TYPE rtsp_transport = RTSP_STREAM_TYPE_UDP;
-    int instance_count = 1;
 
-    bool cam_enabled = false;
-    bool file_r_enabled = false;
-    bool ffmpeg_demux_enabled = false;
-    bool ffmpeg_mux_enabled = false;
-    bool loop = false;
-    bool dec_enabled = true;
-    bool rga_enabled = false;
-    bool drmdisplay_enabled = false;
-    bool x11display_enabled = false;
-    bool enc_enabled = false;
-    bool file_w_enabled = false;
-    bool rtsp_c_enabled = false;
-    bool rtmp_c_enabled = false;
-    bool push_enabled = false;
-    bool savetofile_enabled = false;
-    bool audio_enable = false;
-    bool gb28181_enable = false;
-} DemoConfig;
+    /* 音频与同步 */
+    bool audio_enabled = false; /* --audio/--aplay/--arecord */
+    string aplay_device;        /* --aplay */
+    string arecord_device;      /* --arecord */
+    int sync_mode = 0;          /* -s: 1=视频 2=音频 3=绝对时钟 */
 
-typedef struct _demo_data {
-    DemoConfig config;
-    shared_ptr<Synchronize> sync = nullptr;
-    shared_ptr<ModuleMedia> last_module = nullptr;
-    shared_ptr<ModuleMedia> source_module = nullptr;
-    shared_ptr<ModuleMedia> source_audio_module = nullptr;
-    shared_ptr<ModuleMedia> last_audio_module = nullptr;
-    FILE* file_data = nullptr;
+    /* 其它 */
+    string dump_filename;        /* -f: dump 输入源原始数据 */
+    bool gb28181_enabled = false;
+    string gb28181_user_id;      /* --gb28181_user_id */
+    string gb28181_server_id;    /* --gb28181_server_id */
+    string gb28181_server_ip;    /* --gb28181_server_ip */
+    string gb28181_server_realm; /* --gb28181_server_realm, 默认取 server id */
+    string gb28181_username;     /* --gb28181_username, Digest 鉴权用户名 */
+    string gb28181_password;     /* --gb28181_password, Digest 鉴权密码 */
+    int gb28181_server_port = 5060;
+};
 
-} DemoData;
-
-
-static void usage(char** argv)
+static void usage(const char* prog)
 {
     ff_info(
-        "Usage: %s <Input source> [Options]\n\n"
-        "Options:\n"
-        "-i, --input                  Input image size\n"
-        "-o, --output                 Output image size, default same as input\n"
-        "-a, --inputfmt               Input image format, default MJPEG\n"
-        "-b, --outputfmt              Output image format, default NV12\n"
-#if FFMPEG_SUPPORT
-        "--use_ffmpeg_demux           Use ffmpeg demux. e.g. --use_ffmpeg_demux or --use_ffmpeg_demux=kmsgrab\n"
-        "--use_ffmpeg_mux             Use ffmpeg demux. e.g. --use_ffmpeg_mux or --use_ffmpeg_mux=rtsp\n"
-#endif
-        "-c, --count                  Instance count, default 1\n"
-        "-d, --drmdisplay             Drm display, set display plane, set 0 to auto find plane, default disabled\n"
-        "    --connector              Set drm display connector, default 0 to auto find connector\n"
+        "Usage: %s <Input source> [Options]\n"
+        "       %s [Options] --help\n\n"
+        "Input source:\n"
+        "    Camera device, media file, raw stream file, rtsp:// or rtmp:// url,\n"
+        "    or any url that ffmpeg can open.\n\n"
+        "Examples:\n"
+        "    # decode a file and show it on the drm plane\n"
+        "    %s input.mp4 -d 0\n\n"
+        "    # transcode to h264 and save as mp4\n"
+        "    %s input.mp4 -e h264 -m out.mp4\n\n"
+        "    # camera preview\n"
+        "    %s /dev/video0 -i 1920x1080 -a NV12 -d 0\n\n"
+        "    # pull an rtsp stream over tcp and display with video clock\n"
+        "    %s rtsp://host/path --rtsp_transport tcp -d 0 --sync=video\n\n"
+        "    # segmented recording, 10s per segment, keep 6 segments\n"
+        "    %s rtsp://host/path -e h264 --record clip_%%04u.mp4 \\\n"
+        "        --record_segtime 10000 --record_keep 6\n"
+        "\n"
+        "Input and processing options:\n"
+        "-i, --input WxH              Input image size. e.g. -i 1920x1080\n"
+        "-a, --inputfmt FORMAT        Input pixel/compressed format, default auto\n"
+        "-o, --output WxH             Output image size, default same as input\n"
+        "-b, --outputfmt FORMAT       Output image format, default same as input\n"
+        "-r, --rotate VALUE           Rotate or mirror. 0: none, 1: vflip,\n"
+        "                              2: hflip, 90/180/270: rotate degree\n"
+        "    --dec_disabled           Skip decode, forward compressed stream\n"
+        "-l, --loop                   Loop reading the media file\n"
+        "-c, --count N                Create N pipeline instances\n"
 #if OPENGL_SUPPORT
-        "-x, --x11                    X11 window displays, render the video using opengl. default disabled\n"
+        "    --gl                     Use ModuleImageProcessor (EGL/GLES) instead\n"
+        "                              of RGA for scale/format/rotate\n"
 #endif
-        "-z, --zpos                   Drm display plane zpos, default auto select\n"
-        "-e, --encodetype             Encode encode, set encode type, default disabled\n"
-        "-f, --file                   Enable save source output data to file, set filename, default disabled\n"
-        "--port                       Enable push stream, default rtsp stream, set push port, depend on encode enabled, default disabled\n"
-        "--push_type                  Set push stream type, default rtsp. e.g. --push_type rtmp\n"
-        "--push_path                  Set push stream path, default /live/0. e.g. --push_path /live/test\n"
-        "--rtmp_url                   Set the rtmp client push address. e.g. --rtmp_url rtmp://xxx\n"
-        "--rtsp_transport             Set the rtsp transport type, default udp.\n"
-        "                               e.g. --rtsp_transport tcp | --rtsp_transport multicast\n"
-        "-m, --enmux                  Enable save encode data to file. Enable package as mp4, mkv, flv, ts, ps or raw stream files, muxer type depends on the filename suffix.\n"
-        "                               default disabled. e.g. -m out.mp4 | -m out.mkv | -m out.yuv\n"
-        "-s, --sync                   Enable synchronization module, default disabled. Enable the default audio.\n"
-        "                               e.g. -s | --sync=video | --sync=abs\n"
-        "--audio                      Enable audio, default disabled.\n"
-        "--aplay                      Enable play audio, default disabled. e.g. --aplay plughw:3,0\n"
-        "--arecord                    Enable record audio, default disabled. e.g. --arecord plughw:3,0\n"
-        "-l, --loop                   Loop reads the media file.\n"
-        "--gb28181_user_id            Enable gb28181 client, default disabled. set user id\n"
-        "--gb28181_server_id          Set the server id of gb28181 client\n"
-        "--gb28181_server_ip          Set the server ip of gb28181 client\n"
-        "--gb28181_server_port        Set the server port of gb28181 client\n"
-        "--dec_disabled               Disabled decoder\n"
-        "-r, --rotate                 Image rotation degree, default 0\n"
-        "                               0:   none\n"
-        "                               1:   vertical mirror\n"
-        "                               2:   horizontal mirror\n"
-        "                               90:  90 degree\n"
-        "                               180: 180 degree\n"
-        "                               270: 270 degree\n"
+        "    --duration N             Auto stop after N seconds, 0 waits for\n"
+        "                              EOS or Ctrl+C. handy for quick trials\n"
+        "\n"
+        "Display options:\n"
+        "-d, --drmdisplay PLANE_ID    DRM display, 0 to auto find plane\n"
+        "    --connector CONN_ID      DRM connector, 0 to auto find\n"
+        "-z, --zpos ZPOS              DRM plane zpos, default auto select\n"
+        "-x, --x11                    Window display with OpenGL render\n"
+        "\n"
+        "Encode, save and push options:\n"
+        "-e, --encodetype TYPE        MPP encode: h264, h265 or mjpeg\n"
+        "-m, --enmux URI              Write the pipeline tail to a file or uri,\n"
+        "                              muxer type depends on the suffix.\n"
+        "                              e.g. -m out.mp4 | -m out.h264\n"
+        "    --port PORT              Start inner rtsp/rtmp server on the port\n"
+        "    --push_type rtsp|rtmp    Inner server type, default rtsp\n"
+        "    --push_path PATH         Inner server path, default /live/N\n"
+        "    --rtmp_url URL           Push to an existing rtmp server\n"
+#if FFMPEG_SUPPORT
+        "    --use_ffmpeg_demux[FMT]  Force ModuleFFmpegDemux on input.\n"
+        "                              e.g. --use_ffmpeg_demux=rtsp\n"
+        "    --use_ffmpeg_mux[FMT]    Use ModuleFFmpegMux for -m output.\n"
+        "                              e.g. --use_ffmpeg_mux=rtsp\n"
+        "    --record PATTERN         Segmented recording with ModuleRecorder.\n"
+        "                              e.g. --record clip_%%04u.mp4\n"
+        "    --record_segtime MS      Segment duration in milliseconds\n"
+        "    --record_keep N          Retained segment count, 0 keeps all\n"
+#endif
+        "\n"
+        "Audio and sync options:\n"
+        "    --audio                  Request audio from input or inner server\n"
+        "    --aplay DEVICE           Decode audio and play with ALSA\n"
+        "    --arecord DEVICE         Capture ALSA audio and encode AAC\n"
+        "-s, --sync[=video|abs]      Enable synchronize, default audio clock.\n"
+        "                              The value must follow '=' (getopt rule)\n"
+        "\n"
+        "Network and misc options:\n"
+        "    --rtsp_transport udp|tcp|multicast\n"
+        "    --gb28181_user_id ID     Enable GB28181 client, set local user id\n"
+        "    --gb28181_server_id ID  GB28181 server id (default realm)\n"
+        "    --gb28181_server_ip IP  GB28181 server ip\n"
+        "    --gb28181_server_port PORT\n"
+        "    --gb28181_server_realm REALM\n"
+        "                              SIP Digest realm, defaults to server id\n"
+        "    --gb28181_username NAME  SIP Digest authentication username\n"
+        "    --gb28181_password PASS  SIP Digest authentication password\n"
+        "-f, --file PATH              Dump the source output data to file\n"
+        "-h, --help                   Show this help and exit\n"
         "\n",
-        argv[0]);
+        prog, prog, prog, prog, prog, prog, prog);
 }
 
 static const char* short_options = "i:o:a:b:c:d:z:e:f:m:r:s::xl";
 
-// clang-format off
+/* clang-format off */
 static struct option long_options[] = {
-    {"input", required_argument, NULL, 'i'},
-    {"output", required_argument, NULL, 'o'},
-    {"inputfmt", required_argument, NULL, 'a'},
-    {"outputfmt", required_argument, NULL, 'b'},
-    {"count", required_argument, NULL, 'c'},
-    {"drmdisplay", required_argument, NULL, 'd'},
-    {"connector", required_argument, NULL, 'C'},
-    {"zpos", required_argument, NULL, 'z'},
-    {"encodetype", required_argument, NULL, 'e'},
-    {"file", required_argument, NULL, 'f'},
-    {"port",  required_argument, NULL, 'p'},
-    {"enmux",  required_argument, NULL, 'm'},
-    {"rotate", required_argument, NULL, 'r'},
-    {"audio", no_argument, NULL, 'A'},
-    {"aplay", required_argument, NULL, 'A'},
-    {"arecord", required_argument, NULL, 'A'},
-    {"sync", optional_argument, NULL, 's' },
-    {"rtsp_transport", required_argument, NULL, 'P'},
-    {"push_type", required_argument, NULL, 'p'},
-    {"push_path", required_argument, NULL, 'p'},
-    {"rtmp_url", required_argument, NULL, 'R'},
-#if OPENGL_SUPPORT
-    {"x11", no_argument, NULL, 'x'},
-#endif
+    {"help",              no_argument,       NULL, OPT_HELP},
+    {"input",             required_argument, NULL, 'i'},
+    {"output",            required_argument, NULL, 'o'},
+    {"inputfmt",          required_argument, NULL, 'a'},
+    {"outputfmt",         required_argument, NULL, 'b'},
+    {"count",             required_argument, NULL, 'c'},
+    {"drmdisplay",        required_argument, NULL, 'd'},
+    {"connector",         required_argument, NULL, OPT_CONNECTOR},
+    {"zpos",              required_argument, NULL, 'z'},
+    {"encodetype",        required_argument, NULL, 'e'},
+    {"file",              required_argument, NULL, 'f'},
+    {"enmux",             required_argument, NULL, 'm'},
+    {"rotate",            required_argument, NULL, 'r'},
+    {"sync",              optional_argument, NULL, 's'},
+    {"loop",              no_argument,       NULL, 'l'},
+    {"x11",               no_argument,       NULL, 'x'},
+    {"duration",          required_argument, NULL, OPT_DURATION},
+    {"port",              required_argument, NULL, OPT_PORT},
+    {"push_type",         required_argument, NULL, OPT_PUSH_TYPE},
+    {"push_path",         required_argument, NULL, OPT_PUSH_PATH},
+    {"rtmp_url",          required_argument, NULL, OPT_RTMP_URL},
+    {"rtsp_transport",    required_argument, NULL, OPT_RTSP_TRANSPORT},
+    {"audio",             no_argument,       NULL, OPT_AUDIO},
+    {"aplay",             required_argument, NULL, OPT_APLAY},
+    {"arecord",           required_argument, NULL, OPT_ARECORD},
+    {"dec_disabled",      no_argument,       NULL, OPT_DEC_DISABLED},
+    {"gl",                no_argument,       NULL, OPT_GL},
 #if FFMPEG_SUPPORT
-    {"use_ffmpeg_demux", optional_argument, NULL, 'F'},
-    {"use_ffmpeg_mux", optional_argument, NULL, 'F'},
+    {"use_ffmpeg_demux",  optional_argument, NULL, OPT_USE_FFMPEG_DEMUX},
+    {"use_ffmpeg_mux",    optional_argument, NULL, OPT_USE_FFMPEG_MUX},
+    {"record",            required_argument, NULL, OPT_RECORD},
+    {"record_segtime",    required_argument, NULL, OPT_RECORD_SEGTIME},
+    {"record_keep",       required_argument, NULL, OPT_RECORD_KEEP},
 #endif
-    {"loop", no_argument, NULL, 'l'},
-    {"gb28181_user_id", required_argument, NULL, 'G'},
-    {"gb28181_server_id", required_argument, NULL, 'G'},
-    {"gb28181_server_ip", required_argument, NULL, 'G'},
-    {"gb28181_server_port", required_argument, NULL, 'G'},
-    {"dec_disabled", no_argument, NULL, 'D'},
+    {"gb28181_user_id",     required_argument, NULL, OPT_GB28181_USER_ID},
+    {"gb28181_server_id",   required_argument, NULL, OPT_GB28181_SERVER_ID},
+    {"gb28181_server_ip",   required_argument, NULL, OPT_GB28181_SERVER_IP},
+    {"gb28181_server_port", required_argument, NULL, OPT_GB28181_SERVER_PORT},
+    {"gb28181_server_realm", required_argument, NULL, OPT_GB28181_SERVER_REALM},
+    {"gb28181_username",    required_argument, NULL, OPT_GB28181_USERNAME},
+    {"gb28181_password",    required_argument, NULL, OPT_GB28181_PASSWORD},
     {NULL, 0, NULL, 0}
 };
-// clang-format on
+/* clang-format on */
 
-static int parse_encode_parameters(char* str, EncodeType* encode_type)
+/* 统一的错误输出: 模块连接/初始化失败时返回负 errno, 这里打印后向上传递。 */
+static int fail(const char* what, int ret)
 {
-    if (strstr(str, "264") != NULL) {
-        *encode_type = ENCODE_TYPE_H264;
-    } else if (strstr(str, "265") != NULL) {
-        *encode_type = ENCODE_TYPE_H265;
-    } else if (strstr(str, "jpeg") != NULL) {
-        *encode_type = ENCODE_TYPE_MJPEG;
-    } else {
-        ff_error("Encode Type %s is not Support\n", str);
-        exit(-1);
-    }
-
-    return 0;
+    ff_error("%s failed: %d\n", what, ret);
+    return ret < 0 ? ret : -1;
 }
 
-static int parse_format_parameters(char* str, ImagePara* para)
+/* 解析 "WxH" 形式的尺寸参数。 */
+static int parseSizeValue(const char* str, uint32_t& width, uint32_t& height)
 {
-    uint32_t format = v4l2GetFmtByName(str);
-    if (format != 0) {
-        para->v4l2Fmt = format;
-    } else {
-        ff_error("Format %s is not Support\n", str);
-        exit(-1);
-    }
-
-    return 0;
-}
-
-static int parse_size_parameters(char* str, ImagePara* para)
-{
-    char *p, *buf;
-    const char* delims = "x";
-    uint32_t v[2] = {0, 0};
-    int i = 0;
-
-    if (strstr(str, delims) == NULL) {
-        ff_error("set size format like 640x480 \n");
-        exit(-1);
-    }
-
-    buf = strdup(str);
-    p = strtok(buf, delims);
-    while (p != NULL) {
-        v[i++] = atoi(p);
-        p = strtok(NULL, delims);
-
-        if (i >= 2)
-            break;
-    }
-
-    para->width = v[0];
-    para->height = v[1];
-    para->hstride = para->width;
-    para->vstride = para->height;
-    return 0;
-}
-
-void callback_savetofile(void* ctx, shared_ptr<MediaBuffer> buffer)
-{
-    DemoData* demo = (DemoData*)ctx;
-    void* data;
-    size_t size;
-    if (buffer == NULL)
-        return;
-    data = buffer->getActiveData();
-    size = buffer->getActiveSize();
-    if (demo->file_data)
-        fwrite(data, size, 1, demo->file_data);
-}
-
-void callback_dumpFrametofile(void* ctx, shared_ptr<MediaBuffer> buffer)
-{
-    DemoData* demo = (DemoData*)ctx;
-    if (buffer == NULL)
-        return;
-    shared_ptr<VideoBuffer> buf = dynamic_pointer_cast<VideoBuffer>(buffer);
-
-    if (demo->file_data) {
-        if (buffer->getMediaBufferType() != BUFFER_TYPE_VIDEO || v4l2fmtIsCompressed(buf->getImagePara().v4l2Fmt))
-            dump_normalbuffer_to_file(buf, demo->file_data);
-        else
-            dump_videobuffer_to_file(buf, demo->file_data);
-    }
-}
-
-void add_index_to_filename(char* filename, int index)
-{
-    char suffix[5];
-    char extension[20];
-    sprintf(suffix, "%02d", index);
-
-    if ((filename == nullptr) || (strlen(filename) == 0))
-        return;
-    char* t = strstr(filename, ".");
-    if (t != NULL) {
-        int len = t - filename;
-        strncpy(extension, t, sizeof(extension) - 1);
-        sprintf(filename + len, "_%s%s", suffix, extension);
-    } else {
-        strcat(filename, "_");
-        strcat(filename, suffix);
-    }
-}
-
-int start_instance(DemoData* inst, int inst_index, int inst_count)
-{
-    int ret;
-    ImagePara productor_output_para;
-    DemoConfig* inst_conf = &(inst->config);
-
-    if (inst_count > 1) {
-        add_index_to_filename(inst_conf->dump_filename, inst_index);
-        add_index_to_filename(inst_conf->output_filename, inst_index);
-    }
-
-    ff_info("\n\n==========================================\n");
-    if ((inst_conf->input_image_para.width > 0) && (inst_conf->input_image_para.height > 0)) {
-        inst_conf->input_image_para.hstride = inst_conf->input_image_para.width;
-        inst_conf->input_image_para.vstride = inst_conf->input_image_para.height;
-    }
-
-    if (strlen(inst_conf->input_source) == 0) {
-        ff_error("input source is not set\n");
-        exit(1);
-    }
-
-    if (strncmp(inst_conf->input_source, "rtsp", strlen("rtsp")) == 0) {
-        ff_info("enable rtsp client\n");
-        inst_conf->rtsp_c_enabled = true;
-    } else if (strncmp(inst_conf->input_source, "rtmp", strlen("rtmp")) == 0) {
-        ff_info("enable rtmp client\n");
-        inst_conf->rtmp_c_enabled = true;
-    } else {
-        struct stat st;
-        if (!stat(inst_conf->input_source, &st)) {
-            switch (st.st_mode & S_IFMT) {
-                case S_IFCHR:
-                    ff_info("enable v4l2 camera\n");
-                    inst_conf->cam_enabled = true;
-                    break;
-                case S_IFREG:
-                    ff_info("enable file reader\n");
-                    inst_conf->file_r_enabled = true;
-                    break;
-                case S_IFBLK:
-                case S_IFDIR:
-                case S_IFIFO:
-                case S_IFLNK:
-                case S_IFSOCK:
-                default:
-                    inst_conf->ffmpeg_demux_enabled = true;
-                    break;
-            }
-
-        } else {
-            inst_conf->ffmpeg_demux_enabled = true;
-        }
-    }
-
-    if (common_source_module != NULL) {
-        inst->source_module = common_source_module;
-        goto SOURCE_CREATED;
-    }
-
-#if FFMPEG_SUPPORT
-    if (inst_conf->ffmpeg_demux_enabled) {
-        shared_ptr<ModuleFFmpegDemux> ffmpeg_demux = make_shared<ModuleFFmpegDemux>(inst_conf->input_source, inst_conf->loop ? -1 : 1);
-        ffmpeg_demux->setOutputImagePara(inst_conf->input_image_para);
-        ffmpeg_demux->setInputFormat(inst_conf->ffmpeg_informat);
-        if (inst_conf->rtsp_transport == RTSP_STREAM_TYPE_UDP)
-            ffmpeg_demux->setFormatOption("rtsp_transport", "udp", 0);
-        else if (inst_conf->rtsp_transport == RTSP_STREAM_TYPE_TCP)
-            ffmpeg_demux->setFormatOption("rtsp_transport", "tcp", 0);
-        else
-            ffmpeg_demux->setFormatOption("rtsp_transport", "udp_multicast", 0);
-        /* Reducing probesize can speed up the opening of streams.*/
-        ffmpeg_demux->setFormatOption("probesize", "200K", 0);
-
-        ret = ffmpeg_demux->init();
-        if (ret < 0) {
-            ff_error("Failed to init ffmpeg demux\n");
-            return ret;
-        }
-
-        inst->last_module = ffmpeg_demux;
-        inst->source_module = ffmpeg_demux;
-        goto SOURCE_CREATED;
-    }
-#endif
-
-    if (inst_conf->cam_enabled) {
-        shared_ptr<ModuleCam> cam = make_shared<ModuleCam>(inst_conf->input_source);
-        cam->setOutputImagePara(inst_conf->input_image_para);  // setOutputImage
-        cam->setBufferCount(8);
-        ret = cam->init();
-        if (ret < 0) {
-            ff_error("camera init failed\n");
-            return ret;
-        }
-        inst->last_module = cam;
-    } else if (inst_conf->file_r_enabled) {
-        shared_ptr<ModuleFileReader> file_reader = make_shared<ModuleFileReader>(inst_conf->input_source, inst_conf->loop);
-        if ((inst_conf->input_image_para.width > 0) || (inst_conf->input_image_para.height > 0)) {
-            file_reader->setOutputImagePara(inst_conf->input_image_para);
-        }
-        file_reader->setBufferCount(20);
-        ret = file_reader->init();
-        if (ret < 0) {
-            ff_error("file reader init failed\n");
-            return ret;
-        }
-        inst->last_module = file_reader;
-    } else if (inst_conf->rtsp_c_enabled) {
-        shared_ptr<ModuleRtspClient> rtsp_c = make_shared<ModuleRtspClient>(inst_conf->input_source, inst_conf->rtsp_transport,
-                                                                            true, inst_conf->audio_enable);
-        rtsp_c->setBufferCount(20);
-        ret = rtsp_c->init();
-        if (ret < 0) {
-            ff_error("rtsp client init failed\n");
-            return ret;
-        }
-        inst->last_module = rtsp_c;
-    } else if (inst_conf->rtmp_c_enabled) {
-        shared_ptr<ModuleRtmpClient> rtmp_c = make_shared<ModuleRtmpClient>(inst_conf->input_source);
-        rtmp_c->setBufferCount(20);
-        ret = rtmp_c->init();
-        if (ret < 0) {
-            ff_error("rtsp client init failed\n");
-            return ret;
-        }
-        inst->last_module = rtmp_c;
-    }
-
-    inst->source_module = inst->last_module;
-#if USE_COMMON_SOURCE
-    common_source_module = inst->last_module;
-#endif
-
-SOURCE_CREATED:
-
-    if (inst_conf->sync_opt) {
-        inst->sync = make_shared<Synchronize>(SynchronizeType(inst_conf->sync_opt - 1));
-        inst->sync->setFirstFrameDuration(50000);
-    }
-
-#if AUDIO_SUPPORT
-    if (strlen(inst_conf->arecord)) {
-        SampleInfo info;
-        info.channels = 2;
-        info.fmt = SAMPLE_FMT_S16;
-        info.nb_samples = 1024;
-        info.sample_rate = 48000;
-        auto capture = make_shared<ModuleAlsaCapture>(inst_conf->arecord, info);
-        ret = capture->init();
-        if (ret < 0) {
-            ff_error("capture init failed\n");
-            return ret;
-        }
-        inst->source_audio_module = capture;
-        inst->last_audio_module = capture;
-
-        auto aac_enc = make_shared<ModuleAacEnc>();
-        ret = aac_enc->connectProducer(inst->last_audio_module);
-        if (ret < 0) {
-            ff_error("aac_enc connect failed: %d\n", ret);
-            return ret;
-        }
-        ret = aac_enc->init();
-        if (ret < 0) {
-            ff_error("aac_enc init failed\n");
-            return ret;
-        }
-        inst->last_audio_module = aac_enc;
-    }
-
-    if (strlen(inst_conf->aplay)) {
-        shared_ptr<ModuleAacDec> aac_dec;
-        aac_dec = make_shared<ModuleAacDec>();
-        ret = aac_dec->connectProducer(
-            inst->last_audio_module ? inst->last_audio_module
-                                    : inst->last_module);
-        if (ret < 0) {
-            ff_error("aac_dec connect failed: %d\n", ret);
-            return ret;
-        }
-        ret = aac_dec->init();
-        if (ret < 0) {
-            ff_error("aac_dec init failed\n");
-            return ret;
-        }
-
-        auto aplay = make_shared<ModuleAlsaPlayBack>(inst_conf->aplay);
-        ret = aplay->connectProducer(aac_dec);
-        if (ret < 0) {
-            ff_error("Audio playback connect failed: %d\n", ret);
-            return ret;
-        }
-        aplay->setSynchronize(inst->sync);
-        ret = aplay->init();
-        if (ret < 0) {
-            ff_error("Audio playback init failed\n");
-            return ret;
-        }
-    }
-#endif
-
-    if (inst->source_module != nullptr) {
-        const ImagePara& source_module_output_para = inst->source_module->getOutputImagePara();
-        inst_conf->input_image_para = source_module_output_para;
-
-        if ((inst_conf->output_image_para.width == 0) || (inst_conf->output_image_para.height == 0)) {
-            inst_conf->output_image_para.width = source_module_output_para.width;
-            inst_conf->output_image_para.height = source_module_output_para.height;
-        }
-
-        // hstride and vstride are aligned to 16 bytes
-        inst_conf->output_image_para.hstride = ALIGN(inst_conf->output_image_para.width, 16);
-        inst_conf->output_image_para.vstride = ALIGN(inst_conf->output_image_para.height, 16);
-
-        if (!v4l2fmtIsCompressed(source_module_output_para.v4l2Fmt)) {
-            inst_conf->dec_enabled = false;
-        }
-    } else {
+    if (strstr(str, "x") == NULL) {
+        ff_error("size must be like 640x480\n");
         return -1;
     }
-
-    inst->last_module = inst->source_module;
-
-    // inst_conf->dec_enabled = false;
-    if (inst_conf->dec_enabled) {
-        shared_ptr<ModuleMppDec> dec = make_shared<ModuleMppDec>();
-        ret = dec->connectProducer(inst->last_module);
-        if (ret < 0) {
-            ff_error("Dec connect failed: %d\n", ret);
-            return ret;
-        }
-        /* Some special video sources may require more buffers to decode. */
-        dec->setBufferCount(10);
-        /* Some special video sources may require the split mode to be enabled. */
-        // dec->setNeedSplit(1);
-        /* Reducing the timeout period can increase the decoding rate. */
-        // dec->setOutputTimeOut(0);
-        ret = dec->init();
-        if (ret < 0) {
-            ff_error("Dec init failed\n");
-            return ret;
-        }
-        inst->last_module = dec;
+    width = atoi(str);
+    height = atoi(strstr(str, "x") + 1);
+    if (width == 0 || height == 0) {
+        ff_error("invalid size: %s\n", str);
+        return -1;
     }
-
-    const ImagePara& input_para = inst->last_module->getOutputImagePara();
-    if (!v4l2fmtIsCompressed(input_para.v4l2Fmt)) {
-        if (inst_conf->output_image_para.v4l2Fmt == 0)
-            inst_conf->output_image_para.v4l2Fmt = input_para.v4l2Fmt;
-
-        if ((input_para.height != inst_conf->output_image_para.height)
-            || (input_para.width != inst_conf->output_image_para.width)
-            || (input_para.v4l2Fmt != inst_conf->output_image_para.v4l2Fmt)) {
-            inst_conf->rga_enabled = true;
-        }
-
-        if (inst_conf->rotate != RGA_ROTATE_NONE) {
-            inst_conf->rga_enabled = true;
-        }
-
-        if ((inst_conf->rotate == RGA_ROTATE_90) || (inst_conf->rotate == RGA_ROTATE_270)) {
-            uint32_t t = inst_conf->output_image_para.width;
-            inst_conf->output_image_para.width = inst_conf->output_image_para.height;
-            inst_conf->output_image_para.height = t;
-            t = inst_conf->output_image_para.hstride;
-            inst_conf->output_image_para.hstride = inst_conf->output_image_para.vstride;
-            inst_conf->output_image_para.vstride = t;
-        }
-    }
-
-    // inst_conf->rga_enabled = false;
-    if (inst_conf->rga_enabled) {
-        shared_ptr<ModuleRga> rga = make_shared<ModuleRga>(inst_conf->output_image_para, inst_conf->rotate);
-        ret = rga->connectProducer(inst->last_module);
-        if (ret < 0) {
-            ff_error("rga connect failed: %d\n", ret);
-            return ret;
-        }
-        rga->setBufferCount(2);
-        ret = rga->init();
-        if (ret < 0) {
-            ff_error("rga init failed\n");
-            return ret;
-        }
-        inst->last_module = rga;
-    }
-
-    if (inst_conf->drmdisplay_enabled) {
-        shared_ptr<ModuleDrmDisplay> drm_display = make_shared<ModuleDrmDisplay>();
-        drm_display->setPlanePara(V4L2_PIX_FMT_NV12, inst_conf->drm_display_plane_id,
-                                  PLANE_TYPE_OVERLAY_OR_PRIMARY, inst_conf->drm_display_plane_zpos,
-                                  1, inst_conf->drm_display_conn_id);
-        // drm_display->setPlaneSize(0, 0, 1280, 800);
-        drm_display->setBufferCount(1);
-        ret = drm_display->connectProducer(inst->last_module);
-        if (ret < 0) {
-            ff_error("drm display connect failed: %d\n", ret);
-            return ret;
-        }
-        drm_display->setSynchronize(inst->sync);
-        ret = drm_display->init();
-        if (ret < 0) {
-            ff_error("drm display init failed\n");
-            return ret;
-        }
-
-        // drm_display->setPlaneDisplayMode(DrmDisplayPlane::SINGLE_WINDOW_DISPLAY);
-        auto input_para = drm_display->getInputImagePara();
-        uint32_t t_h, t_v;
-        drm_display->getPlaneSize(&t_h, &t_v);
-        int hc, vc;
-        int s = sqrt(inst_count);
-        if ((s * s) < inst_count) {
-            if ((s * (s + 1)) < inst_count)
-                vc = s + 1;
-            else
-                vc = s;
-            hc = s + 1;
-        } else {
-            hc = vc = s;
-        }
-
-
-        ff_info("t_h t_v %d %d\n", t_h, t_v);
-        ff_info("hc vc %d %d\n", hc, vc);
-        int h_o = inst_index % hc;
-        int v_o = inst_index / hc;
-        uint32_t dw = t_h / hc;
-        uint32_t dh = t_v / vc;
-        ff_info("dw dh %d %d\n", dw, dh);
-        ff_info("w h %d %d\n", input_para.width, input_para.height);
-        uint32_t w = std::min(dw, input_para.width);
-        uint32_t h = std::min(dh, input_para.height);
-        uint32_t x = (dw - w) / 2 + h_o * dw;
-        uint32_t y = (dh - h) / 2 + v_o * dh;
-
-        ff_info("x y w h %d %d %d %d\n", x, y, w, h);
-
-        drm_display->setWindowRect(x, y, w, h);
-    }
-#if OPENGL_SUPPORT
-    else if (inst_conf->x11display_enabled) {
-        shared_ptr<ModuleRendererVideo> x11_display = make_shared<ModuleRendererVideo>();
-        ret = x11_display->connectProducer(inst->last_module);
-        if (ret < 0) {
-            ff_error("x11 display connect failed: %d\n", ret);
-            return ret;
-        }
-        x11_display->setSynchronize(inst->sync);
-        ret = x11_display->init();
-        if (ret < 0) {
-            ff_error("x11 display init failed\n");
-            return ret;
-        }
-    }
-#endif
-
-    if (inst_conf->enc_enabled) {
-        shared_ptr<ModuleMppEnc> enc = make_shared<ModuleMppEnc>(inst_conf->encode_type);
-        ret = enc->connectProducer(inst->last_module);
-        if (ret < 0) {
-            ff_error("Enc connect failed: %d\n", ret);
-            return ret;
-        }
-        enc->setBufferCount(8);
-        enc->setInputCachePoolSize(0);
-        // enc->setOutputTimeOut(10);
-        enc->setDuration(0);  // Use the input source timestamp
-        ret = enc->init();
-        if (ret < 0) {
-            ff_error("Enc init failed\n");
-            return ret;
-        }
-        inst->last_module = enc;
-    }
-
-    if (inst_conf->file_w_enabled) {
-        do {
-#if FFMPEG_SUPPORT
-            if (inst_conf->ffmpeg_mux_enabled) {
-                shared_ptr<ModuleFFmpegMux> ffmpeg_muxer = make_shared<ModuleFFmpegMux>(inst_conf->output_filename, inst_conf->ffmpeg_outformat);
-                ret = ffmpeg_muxer->connectProducer(inst->last_module);
-                if (ret < 0) {
-                    ff_error("FFmpeg mux video connect failed: %d\n", ret);
-                    return ret;
-                }
-                if (inst_conf->sync_opt)
-                    ffmpeg_muxer->setSynchronize(make_shared<Synchronize>(SynchronizeType(inst_conf->sync_opt - 1)));
-
-                if (inst_conf->audio_enable) {
-                    auto audio_producer = inst->last_audio_module ? inst->last_audio_module : inst->source_module;
-                    if (audio_producer != inst->last_module) {
-                        ret = ffmpeg_muxer->connectProducer(audio_producer);
-                        if (ret < 0) {
-                            ff_error("FFmpeg mux audio connect failed: %d\n", ret);
-                            return ret;
-                        }
-                    }
-                }
-                ret = ffmpeg_muxer->init();
-                if (ret < 0) {
-                    ff_error("Failed to init ffmpeg muxer\n");
-                    return ret;
-                }
-                break;
-            }
-#endif
-            shared_ptr<ModuleFileWriter> file_writer = make_shared<ModuleFileWriter>(inst_conf->output_filename);
-            ret = file_writer->connectProducer(inst->last_module);
-            if (ret < 0) {
-                ff_error("File writer video connect failed: %d\n", ret);
-                return ret;
-            }
-            if (inst_conf->audio_enable) {
-                auto audio_producer = inst->last_audio_module ? inst->last_audio_module : inst->source_module;
-                if (audio_producer != inst->last_module) {
-                    ret = file_writer->connectProducer(audio_producer);
-                    if (ret < 0) {
-                        ff_error("File writer audio connect failed: %d\n", ret);
-                        return ret;
-                    }
-                }
-            }
-            ret = file_writer->init();
-            if (ret < 0) {
-                ff_error("ModuleFileWriter init failed\n");
-                return ret;
-            }
-        } while (0);
-    }
-
-    if (inst_conf->push_enabled) {
-        if (strlen(inst_conf->push_path) == 0)
-            sprintf(inst_conf->push_path, "/live/%d", inst_index);
-
-        if (inst_conf->push_type) {
-            shared_ptr<ModuleRtmpServer> rtmp_s = make_shared<ModuleRtmpServer>(inst_conf->push_path,
-                                                                                inst_conf->push_port);
-            ret = rtmp_s->connectProducer(inst->last_module);
-            if (ret < 0) {
-                ff_error("rtmp server video connect failed: %d\n", ret);
-                return ret;
-            }
-            if (inst_conf->audio_enable) {
-                auto audio_producer = inst->last_audio_module
-                                          ? inst->last_audio_module
-                                          : inst->source_module;
-                if (audio_producer != inst->last_module) {
-                    ret = rtmp_s->connectProducer(audio_producer);
-                    if (ret < 0) {
-                        ff_error("rtmp server audio connect failed: %d\n", ret);
-                        return ret;
-                    }
-                }
-            }
-            rtmp_s->setBufferCount(0);
-            if (inst_conf->sync_opt)
-                rtmp_s->setSynchronize(make_shared<Synchronize>(SynchronizeType(inst_conf->sync_opt - 1)));
-
-            ret = rtmp_s->init();
-            if (ret) {
-                ff_error("rtmp server init failed\n");
-                return ret;
-            }
-        } else {
-            shared_ptr<ModuleRtspServer> rtsp_s = make_shared<ModuleRtspServer>(inst_conf->push_path,
-                                                                                inst_conf->push_port);
-            ret = rtsp_s->connectProducer(inst->last_module);
-            if (ret < 0) {
-                ff_error("rtsp server video connect failed: %d\n", ret);
-                return ret;
-            }
-            if (inst_conf->audio_enable) {
-                auto audio_producer = inst->last_audio_module ? inst->last_audio_module : inst->source_module;
-                if (audio_producer != inst->last_module) {
-                    ret = rtsp_s->connectProducer(audio_producer);
-                    if (ret < 0) {
-                        ff_error("rtsp server audio connect failed: %d\n", ret);
-                        return ret;
-                    }
-                }
-            }
-            if (inst_conf->sync_opt)
-                rtsp_s->setSynchronize(make_shared<Synchronize>(SynchronizeType(inst_conf->sync_opt - 1)));
-            ret = rtsp_s->init();
-            if (ret) {
-                ff_error("rtsp server init failed\n");
-                return ret;
-            }
-        }
-        ff_info("\n Start push stream: %s://LocalIpAddr:%d%s\n\n",
-                inst_conf->push_type ? "rtmp" : "rtsp", inst_conf->push_port,
-                inst_conf->push_path);
-    }
-
-    if (strlen(inst_conf->rtmp_url) > 0) {
-        shared_ptr<ModuleRtmpClient> rtmp_c_push = make_shared<ModuleRtmpClient>(inst_conf->rtmp_url, ImagePara(), 0);
-        ret = rtmp_c_push->connectProducer(inst->last_module);
-        if (ret < 0) {
-            ff_error("rtmp client push connect failed: %d\n", ret);
-            return ret;
-        }
-        if (inst_conf->sync_opt)
-            rtmp_c_push->setSynchronize(make_shared<Synchronize>(SynchronizeType(inst_conf->sync_opt - 1)));
-
-        ret = rtmp_c_push->init();
-        if (ret) {
-            ff_error("Fail to init rtmp client push\n");
-            return ret;
-        }
-        ff_info("Rtmp client start push stream: %s\n\n", inst_conf->rtmp_url);
-    }
-
-    if (inst_conf->gb28181_enable) {
-        auto gb28181 = make_shared<ModuleGB28181Client>(inst_conf->gb28181_user_id, "ffmedia");
-        ret = gb28181->connectProducer(inst->last_module);
-        if (ret < 0) {
-            ff_error("gb28181 connect failed: %d\n", ret);
-            return ret;
-        }
-        if (inst_conf->sync_opt)
-            gb28181->setSynchronize(make_shared<Synchronize>(SynchronizeType(inst_conf->sync_opt - 1)));
-
-        gb28181->setServerConfig(inst_conf->gb28181_server_id, inst_conf->gb28181_server_ip,
-                                 inst_conf->gb28181_server_ip, inst_conf->gb28181_server_port);
-        ret = gb28181->init();
-        if (ret) {
-            ff_error("Failed to init gb28181\n");
-            return ret;
-        }
-    }
-
-    if (inst_conf->savetofile_enabled) {
-        inst->file_data = fopen(inst_conf->dump_filename, "wb");
-        if (!inst->file_data) {
-            ff_error("Failed to open dump file: %s\n",
-                     inst_conf->dump_filename);
-            return -errno;
-        }
-        auto dump_file_cb = std::bind(callback_dumpFrametofile, inst, std::placeholders::_3);
-        if (!inst->source_module->addExternalConsumer("source-dump",
-                                                      dump_file_cb)) {
-            ff_error("Failed to add source dump consumer\n");
-            return -1;
-        }
-    }
-
-    // clang-format off
-	ff_info("\n"
-             "Input Source:   %s\n"
-			 "Input format:   %dx%d %s\n"
-			 "Output format:  %dx%d %s\n"
-			 "Encode type:    %s\n"
-			 "Decoder:        %s\n"
-			 "Rga:            %s\n"
-			 "Encoder:        %s\n"
-			 "RtspClient:     %s\n"
-             "File writer:    %s\n"
-			 "File:           %s\n"
-			 "%s push:      %s\n",
-			 inst_conf->input_source,
-			 inst_conf->input_image_para.width, inst_conf->input_image_para.height, v4l2GetFmtName(inst_conf->input_image_para.v4l2Fmt),
-			 inst_conf->output_image_para.width, inst_conf->output_image_para.height, v4l2GetFmtName(inst_conf->output_image_para.v4l2Fmt),
-			 inst_conf->encode_type == ENCODE_TYPE_H264 ? "H264" : "H265",
-			 inst_conf->dec_enabled ? "enable" : "disable",
-			 inst_conf->rga_enabled ? "enable" : "disable",
-			 inst_conf->enc_enabled ? "enable" : "disable",
-			 inst_conf->rtsp_c_enabled ? "enable" : "disable",
-			 inst_conf->file_w_enabled ? inst_conf->output_filename : "disable",
- 			 inst_conf->savetofile_enabled ? inst_conf->dump_filename : "disable",
-             inst_conf->push_type ? "Rtmp" : "Rtsp",
-			 inst_conf->push_enabled ? to_string(inst_conf->push_port).c_str() : "disable");
-    // clang-format on
-
     return 0;
 }
 
-static int parse_config(int argc, char** argv, DemoConfig* config)
+static int parseSize(const char* str, ImagePara& para)
 {
-    int ret;
-    int i, c, option_index = 0;
-    strcpy(config->input_source, argv[1]);
+    int ret = parseSizeValue(str, para.width, para.height);
+    if (ret == 0) {
+        para.hstride = para.width;
+        para.vstride = para.height;
+    }
+    return ret;
+}
 
-    /* Dealing with options  */
-    while ((c = getopt_long(argc, argv, short_options, long_options, &option_index)) != -1) {
+static int parseFormat(const char* str, ImagePara& para)
+{
+    uint32_t format = v4l2GetFmtByName(str);
+    if (format == 0) {
+        ff_error("format %s is not supported\n", str);
+        return -1;
+    }
+    para.v4l2Fmt = format;
+    return 0;
+}
+
+static int parseEncodeType(const char* str, EncodeType& type)
+{
+    if (strstr(str, "264") != NULL)
+        type = ENCODE_TYPE_H264;
+    else if (strstr(str, "265") != NULL)
+        type = ENCODE_TYPE_H265;
+    else if (strstr(str, "jpeg") != NULL)
+        type = ENCODE_TYPE_MJPEG;
+    else {
+        ff_error("encode type %s is not supported\n", str);
+        return -1;
+    }
+    return 0;
+}
+
+static int parseRotate(const char* str, RgaRotate& rotate)
+{
+    switch (atoi(str)) {
+        case 0:
+            rotate = RGA_ROTATE_NONE;
+            return 0;
+        case 1:
+            rotate = RGA_ROTATE_VFLIP;
+            return 0;
+        case 2:
+            rotate = RGA_ROTATE_HFLIP;
+            return 0;
+        case 90:
+            rotate = RGA_ROTATE_90;
+            return 0;
+        case 180:
+            rotate = RGA_ROTATE_180;
+            return 0;
+        case 270:
+            rotate = RGA_ROTATE_270;
+            return 0;
+        default:
+            ff_error("rotate(%s) is not supported\n", str);
+            return -1;
+    }
+}
+
+/* 多实例时为输出文件名追加实例序号: out.mp4 -> out_00.mp4 */
+static string indexedFilename(const string& name, int index)
+{
+    if (name.empty())
+        return name;
+    char suffix[16];
+    snprintf(suffix, sizeof(suffix), "_%02d", index);
+    size_t dot = name.find_last_of('.');
+    if (dot == string::npos || dot == 0)
+        return name + suffix;
+    return name.substr(0, dot) + suffix + name.substr(dot);
+}
+
+/* 按实例序号复制一份配置, 使每个实例的输出文件互不冲突。 */
+static DemoConfig instanceConfig(const DemoConfig& config, int index, int count)
+{
+    DemoConfig instance = config;
+    if (count > 1) {
+        instance.dump_filename = indexedFilename(config.dump_filename, index);
+        instance.output_filename = indexedFilename(config.output_filename, index);
+#if FFMPEG_SUPPORT
+        instance.record_pattern = indexedFilename(config.record_pattern, index);
+#endif
+    }
+    return instance;
+}
+
+static int parseConfig(int argc, char** argv, DemoConfig& config)
+{
+    int c, option_index = 0;
+
+    while ((c = getopt_long(argc, argv, short_options, long_options,
+                            &option_index))
+           != -1) {
         switch (c) {
+            case OPT_HELP:
+                usage(argv[0]);
+                exit(0);
             case 'i':
-                parse_size_parameters(optarg, &(config->input_image_para));
+                if (parseSize(optarg, config.input_para) != 0)
+                    return -1;
                 break;
             case 'o':
-                parse_size_parameters(optarg, &(config->output_image_para));
+                if (parseSize(optarg, config.output_para) != 0)
+                    return -1;
                 break;
             case 'a':
-                parse_format_parameters(optarg, &(config->input_image_para));
+                if (parseFormat(optarg, config.input_para) != 0)
+                    return -1;
                 break;
             case 'b':
-                parse_format_parameters(optarg, &(config->output_image_para));
+                if (parseFormat(optarg, config.output_para) != 0)
+                    return -1;
                 break;
             case 'c':
-                config->instance_count = atoi(optarg);
+                config.instance_count = atoi(optarg);
                 break;
             case 'd':
-                config->drm_display_plane_id = atoi(optarg);
-                config->drmdisplay_enabled = true;
+                config.drm_plane_id = atoi(optarg);
+                config.drm_display = true;
                 break;
-            case 'C':
-                config->drm_display_conn_id = atoi(optarg);
-                break;
-            case 'x':
-                config->x11display_enabled = true;
-                break;
-            case 'l':
-                config->loop = true;
+            case OPT_CONNECTOR:
+                config.drm_conn_id = atoi(optarg);
                 break;
             case 'z':
-                config->drm_display_plane_zpos = atoi(optarg);
+                config.drm_zpos = atoi(optarg);
                 break;
             case 'e':
-                ret = parse_encode_parameters(optarg, &(config->encode_type));
-                if (!ret)
-                    config->enc_enabled = true;
+                if (parseEncodeType(optarg, config.encode_type) != 0)
+                    return -1;
+                config.enc_enabled = true;
                 break;
             case 'f':
-                strcpy(config->dump_filename, optarg);
-                config->savetofile_enabled = true;
-                break;
-            case 'p':
-                if (strcmp(long_options[option_index].name, "port") == 0) {
-                    config->push_port = atoi(optarg);
-                    config->push_enabled = true;
-                } else if (strcmp(long_options[option_index].name, "push_path") == 0) {
-                    strncpy(config->push_path, optarg, sizeof(config->push_path) - 1);
-                    config->push_path[sizeof(config->push_path) - 1] = '\0';
-                } else if (strcmp(long_options[option_index].name, "push_type") == 0) {
-                    if (strcmp(optarg, "rtmp") == 0)
-                        config->push_type = 1;
-                    else
-                        config->push_type = 0;
-                }
-                break;
-            case 'R':
-                strcpy(config->rtmp_url, optarg);
-                break;
-            case 'P':
-                if (strcmp(optarg, "udp") == 0)
-                    config->rtsp_transport = RTSP_STREAM_TYPE_UDP;
-                else if (strcmp(optarg, "tcp") == 0)
-                    config->rtsp_transport = RTSP_STREAM_TYPE_TCP;
-                else if (strcmp(optarg, "multicast") == 0)
-                    config->rtsp_transport = RTSP_STREAM_TYPE_MULTICAST;
-                else
-                    config->rtsp_transport = RTSP_STREAM_TYPE_UDP;
+                config.dump_filename = optarg;
                 break;
             case 'm':
-                strcpy(config->output_filename, optarg);
-                config->file_w_enabled = true;
-                break;
-            case 's':
-                if (optarg == nullptr)
-                    config->sync_opt = 2;
-                else {
-                    if (strcmp(optarg, "video") == 0)
-                        config->sync_opt = 1;
-                    else if (strcmp(optarg, "abs") == 0)
-                        config->sync_opt = 3;
-                    else
-                        config->sync_opt = 2;
-                }
-                break;
-            case 'A':
-                config->audio_enable = true;
-                if (strcmp(long_options[option_index].name, "aplay") == 0) {
-                    strncpy(config->aplay, optarg, sizeof(config->aplay) - 1);
-                    config->aplay[sizeof(config->aplay) - 1] = '\0';
-                } else if (strcmp(long_options[option_index].name, "arecord") == 0) {
-                    strncpy(config->arecord, optarg, sizeof(config->arecord) - 1);
-                    config->arecord[sizeof(config->arecord) - 1] = '\0';
-                }
-                break;
-            case 'G':
-                config->gb28181_enable = true;
-                if (strcmp(long_options[option_index].name, "gb28181_user_id") == 0) {
-                    strncpy(config->gb28181_user_id, optarg, sizeof(config->gb28181_user_id) - 1);
-                    config->gb28181_user_id[sizeof(config->gb28181_user_id) - 1] = '\0';
-                } else if (strcmp(long_options[option_index].name, "gb28181_server_id") == 0) {
-                    strncpy(config->gb28181_server_id, optarg, sizeof(config->gb28181_server_id) - 1);
-                    config->gb28181_server_id[sizeof(config->gb28181_server_id) - 1] = '\0';
-                } else if (strcmp(long_options[option_index].name, "gb28181_server_ip") == 0) {
-                    strncpy(config->gb28181_server_ip, optarg, sizeof(config->gb28181_server_ip) - 1);
-                    config->gb28181_user_id[sizeof(config->gb28181_user_id) - 1] = '\0';
-                } else if (strcmp(long_options[option_index].name, "gb28181_server_port") == 0) {
-                    config->gb28181_server_port = atoi(optarg);
-                }
-
-                break;
-            case 'D':
-                config->dec_enabled = false;
+                config.output_filename = optarg;
                 break;
             case 'r':
-                i = atoi(optarg);
-                switch (i) {
-                    case 0:
-                        config->rotate = RGA_ROTATE_NONE;
-                        break;
-                    case 1:
-                        config->rotate = RGA_ROTATE_VFLIP;
-                        break;
-                    case 2:
-                        config->rotate = RGA_ROTATE_HFLIP;
-                        break;
-                    case 90:
-                        config->rotate = RGA_ROTATE_90;
-                        break;
-                    case 180:
-                        config->rotate = RGA_ROTATE_180;
-                        break;
-                    case 270:
-                        config->rotate = RGA_ROTATE_270;
-                        break;
-                    default:
-                        ff_error("Roate(%d) is not supported\n", i);
-                        return -1;
+                if (parseRotate(optarg, config.rotate) != 0)
+                    return -1;
+                break;
+            case 'l':
+                config.loop = true;
+                break;
+            case 'x':
+                config.window_display = true;
+                break;
+            case 's':
+                /* -s 默认音频时钟; --sync=video / --sync=abs 指定时钟 */
+                if (optarg == NULL || strcmp(optarg, "audio") == 0)
+                    config.sync_mode = 2;
+                else if (strcmp(optarg, "video") == 0)
+                    config.sync_mode = 1;
+                else if (strcmp(optarg, "abs") == 0)
+                    config.sync_mode = 3;
+                else {
+                    ff_error("unsupported sync mode: %s\n", optarg);
+                    return -1;
                 }
+                break;
+            case OPT_DURATION:
+                config.duration_sec = atoi(optarg);
+                if (config.duration_sec < 0) {
+                    ff_error("--duration must be >= 0\n");
+                    return -1;
+                }
+                break;
+            case OPT_PORT:
+                config.push_port = atoi(optarg);
+                config.push_enabled = true;
+                break;
+            case OPT_PUSH_TYPE:
+                config.push_rtmp = (strcmp(optarg, "rtmp") == 0);
+                break;
+            case OPT_PUSH_PATH:
+                config.push_path = optarg;
+                break;
+            case OPT_RTMP_URL:
+                config.rtmp_url = optarg;
+                break;
+            case OPT_RTSP_TRANSPORT:
+                if (strcmp(optarg, "tcp") == 0)
+                    config.rtsp_transport = RTSP_STREAM_TYPE_TCP;
+                else if (strcmp(optarg, "multicast") == 0)
+                    config.rtsp_transport = RTSP_STREAM_TYPE_MULTICAST;
+                else
+                    config.rtsp_transport = RTSP_STREAM_TYPE_UDP;
+                break;
+            case OPT_AUDIO:
+            case OPT_APLAY:
+            case OPT_ARECORD:
+                /* 任一音频选项都开启音频分支 */
+                config.audio_enabled = true;
+                if (c == OPT_APLAY)
+                    config.aplay_device = optarg;
+                else if (c == OPT_ARECORD)
+                    config.arecord_device = optarg;
+                break;
+            case OPT_DEC_DISABLED:
+                config.dec_enabled = false;
+                break;
+            case OPT_GL:
+#if OPENGL_SUPPORT
+                config.use_gpu = true;
+#else
+                ff_error("--gl requires OpenGL support\n");
+                return -1;
+#endif
                 break;
 #if FFMPEG_SUPPORT
-            case 'F':
-                if (strcmp(long_options[option_index].name, "use_ffmpeg_demux") == 0) {
-                    config->ffmpeg_demux_enabled = true;
-                    if (optarg) {
-                        strncpy(config->ffmpeg_informat, optarg, sizeof config->ffmpeg_informat);
-                        config->ffmpeg_informat[sizeof(config->ffmpeg_informat) - 1] = '\0';
-                    }
-
-                } else if (strcmp(long_options[option_index].name, "use_ffmpeg_mux") == 0) {
-                    config->ffmpeg_mux_enabled = true;
-                    if (optarg) {
-                        strncpy(config->ffmpeg_outformat, optarg, sizeof config->ffmpeg_outformat);
-                        config->ffmpeg_outformat[sizeof(config->ffmpeg_outformat) - 1] = '\0';
-                    }
-                }
+            case OPT_USE_FFMPEG_DEMUX:
+                config.ffmpeg_demux = true;
+                if (optarg)
+                    config.ffmpeg_in_format = optarg;
+                break;
+            case OPT_USE_FFMPEG_MUX:
+                config.ffmpeg_mux = true;
+                if (optarg)
+                    config.ffmpeg_out_format = optarg;
+                break;
+            case OPT_RECORD:
+                config.record_pattern = optarg;
+                break;
+            case OPT_RECORD_SEGTIME:
+                config.record_segtime_ms = strtoull(optarg, NULL, 0);
+                break;
+            case OPT_RECORD_KEEP:
+                config.record_keep = strtoul(optarg, NULL, 0);
                 break;
 #endif
+            case OPT_GB28181_USER_ID:
+            case OPT_GB28181_SERVER_ID:
+            case OPT_GB28181_SERVER_IP:
+            case OPT_GB28181_SERVER_PORT:
+            case OPT_GB28181_SERVER_REALM:
+            case OPT_GB28181_USERNAME:
+            case OPT_GB28181_PASSWORD:
+                /* 任一 gb28181 选项都启用该分支 */
+                config.gb28181_enabled = true;
+                if (c == OPT_GB28181_USER_ID)
+                    config.gb28181_user_id = optarg;
+                else if (c == OPT_GB28181_SERVER_ID)
+                    config.gb28181_server_id = optarg;
+                else if (c == OPT_GB28181_SERVER_IP)
+                    config.gb28181_server_ip = optarg;
+                else if (c == OPT_GB28181_SERVER_REALM)
+                    config.gb28181_server_realm = optarg;
+                else if (c == OPT_GB28181_USERNAME)
+                    config.gb28181_username = optarg;
+                else if (c == OPT_GB28181_PASSWORD)
+                    config.gb28181_password = optarg;
+                else
+                    config.gb28181_server_port = atoi(optarg);
+                break;
             default:
                 return -1;
         }
     }
+
+    /* 第一个非选项参数为输入源 */
+    if (optind < argc)
+        config.input_source = argv[optind];
+    if (config.input_source.empty()) {
+        ff_error("input source is not set\n");
+        return -1;
+    }
+
+    /* GB28181 需要完整的注册信息, 在此给出明确错误而不是留到模块深处 */
+    if (config.gb28181_enabled
+        && (config.gb28181_user_id.empty() || config.gb28181_server_id.empty()
+            || config.gb28181_server_ip.empty())) {
+        ff_error("GB28181 requires --gb28181_user_id, --gb28181_server_id "
+                 "and --gb28181_server_ip\n");
+        return -1;
+    }
+
+#if FFMPEG_SUPPORT
+    if (config.record_pattern.empty()
+        && (config.record_segtime_ms > 0 || config.record_keep > 0))
+        ff_warn("--record_segtime/--record_keep take effect only with --record\n");
+#endif
     return 0;
 }
 
+/* =========================================================================
+ * 2. 单个实例的管线构建
+ * ========================================================================= */
+
+/* 一套独立的媒体管线。生产者持有消费者的强引用, 因此只需显式持有各源模块;
+ * raw_tail/audio_tail 用于后续挂接输出分支。 */
+struct Pipeline {
+    shared_ptr<ModuleMedia> video_source; /* 视频输入源 */
+    shared_ptr<ModuleMedia> audio_source; /* ALSA 采集源(--arecord) */
+    shared_ptr<ModuleMedia> raw_tail;     /* RAW 视频链末端 */
+    shared_ptr<ModuleMedia> audio_tail;   /* AAC 音频链末端(--arecord) */
+    shared_ptr<Synchronize> sync;         /* 音视频同步时钟(-s) */
+    FILE* dump_file = nullptr;            /* -f dump 文件 */
+};
+
+/* 计算把 count 个画面铺满一个矩形的网格布局。 */
+static void gridLayout(int count, int& cols, int& rows)
+{
+    int side = (int)sqrt((double)count);
+    if (side * side >= count) {
+        cols = rows = side;
+    } else if (side * (side + 1) >= count) {
+        cols = side + 1;
+        rows = side;
+    } else {
+        cols = rows = side + 1;
+    }
+}
+
+/* 按输入类型选择源模块:
+ *   rtsp:// -> ModuleRtspClient   rtmp:// -> ModuleRtmpClient(拉流)
+ *   字符设备 -> ModuleCam          普通文件 -> ModuleFileReader
+ *   其它(URL/设备) 或 --use_ffmpeg_demux -> ModuleFFmpegDemux */
+static int createVideoSource(const DemoConfig& config, Pipeline& pl)
+{
+    int ret;
+    const string& source = config.input_source;
+    shared_ptr<ModuleMedia> module;
+
+    bool force_ffmpeg =
+#if FFMPEG_SUPPORT
+        config.ffmpeg_demux;
+#else
+        false;
+#endif
+
+    if (!force_ffmpeg && source.compare(0, 4, "rtsp") == 0) {
+        ff_info("input source: rtsp client\n");
+        auto rtsp = make_shared<ModuleRtspClient>(source, config.rtsp_transport,
+                                                  true, config.audio_enabled);
+        rtsp->setBufferCount(20);
+        module = rtsp;
+    } else if (!force_ffmpeg && source.compare(0, 4, "rtmp") == 0) {
+        ff_info("input source: rtmp client\n");
+        auto rtmp = make_shared<ModuleRtmpClient>(source);
+        rtmp->setBufferCount(20);
+        module = rtmp;
+    } else if (!force_ffmpeg) {
+        struct stat st;
+        if (stat(source.c_str(), &st) == 0 && S_ISCHR(st.st_mode)) {
+            ff_info("input source: v4l2 camera\n");
+            auto cam = make_shared<ModuleCam>(source);
+            cam->setOutputImagePara(config.input_para);
+            cam->setBufferCount(4);
+            module = cam;
+        } else if (stat(source.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            ff_info("input source: file reader\n");
+            auto reader = make_shared<ModuleFileReader>(source, config.loop);
+            if (config.input_para.width > 0 || config.input_para.height > 0)
+                reader->setOutputImagePara(config.input_para);
+            reader->setBufferCount(20);
+            module = reader;
+        }
+    }
+
+    if (!module) {
+#if FFMPEG_SUPPORT
+        ff_info("input source: ffmpeg demux\n");
+        /* loop: -1 表示无限循环, 1 表示读一遍 */
+        auto demux = make_shared<ModuleFFmpegDemux>(source, config.loop ? -1 : 1);
+        demux->setOutputImagePara(config.input_para);
+        demux->setInputFormat(config.ffmpeg_in_format);
+        if (config.rtsp_transport == RTSP_STREAM_TYPE_TCP)
+            demux->setFormatOption("rtsp_transport", "tcp", 0);
+        else if (config.rtsp_transport == RTSP_STREAM_TYPE_MULTICAST)
+            demux->setFormatOption("rtsp_transport", "udp_multicast", 0);
+        else
+            demux->setFormatOption("rtsp_transport", "udp", 0);
+        /* 减小探测数据量可以加快拉流启动 */
+        demux->setFormatOption("probesize", "200K", 0);
+        module = demux;
+#else
+        ff_error("unsupported input source: %s\n", source.c_str());
+        return -1;
+#endif
+    }
+
+    ret = module->init();
+    if (ret < 0)
+        return fail("source init", ret);
+
+    pl.video_source = module;
+    pl.raw_tail = module;
+    return 0;
+}
+
+#if OPENGL_SUPPORT
+/* 把 demo 的旋转参数映射为 ModuleImageProcessor 的 transform 参数。 */
+static void gpuTransform(RgaRotate rotate, int64_t& rotation, bool& mirror,
+                         bool& flip)
+{
+    switch (rotate) {
+        case RGA_ROTATE_90:
+            rotation = 90;
+            break;
+        case RGA_ROTATE_180:
+            rotation = 180;
+            break;
+        case RGA_ROTATE_270:
+            rotation = 270;
+            break;
+        case RGA_ROTATE_VFLIP:
+            flip = true;
+            break;
+        case RGA_ROTATE_HFLIP:
+            mirror = true;
+            break;
+        default:
+            break;
+    }
+}
+#endif
+
+/* 视频处理链: 源(或解码) -> [缩放/格式转换/旋转]。
+ * raw_tail 从源模块开始, 按需串接 ModuleMppDec 与 ModuleRga(或 --gl 的
+ * ModuleImageProcessor)。 */
+static int buildVideoChain(const DemoConfig& config, Pipeline& pl)
+{
+    int ret;
+    const ImagePara source_para = pl.raw_tail->getOutputImagePara();
+
+    /* 输出尺寸缺省跟随输入 */
+    ImagePara output_para = config.output_para;
+    if (output_para.width == 0)
+        output_para.width = source_para.width;
+    if (output_para.height == 0)
+        output_para.height = source_para.height;
+
+    /* 1) 解码: 压缩码流交给 ModuleMppDec, RAW 输入直接进入下一步 */
+    if (config.dec_enabled && v4l2fmtIsCompressed(source_para.v4l2Fmt)) {
+        auto dec = make_shared<ModuleMppDec>();
+        ret = dec->connectProducer(pl.raw_tail);
+        if (ret < 0)
+            return fail("decoder connect", ret);
+        /* 部分码流需要更多解码缓冲 */
+        dec->setBufferCount(10);
+        ret = dec->init();
+        if (ret < 0)
+            return fail("decoder init", ret);
+        pl.raw_tail = dec;
+    }
+
+    /* 2) 缩放/格式转换/旋转: 输出参数与解码结果不一致或要求旋转时插入处理模块 */
+    const ImagePara decoded_para = pl.raw_tail->getOutputImagePara();
+    bool need_process = false;
+
+    if (!v4l2fmtIsCompressed(decoded_para.v4l2Fmt)) {
+        if (output_para.v4l2Fmt == 0)
+            output_para.v4l2Fmt = decoded_para.v4l2Fmt;
+        if (decoded_para.width != output_para.width
+            || decoded_para.height != output_para.height
+            || decoded_para.v4l2Fmt != output_para.v4l2Fmt)
+            need_process = true;
+        if (config.rotate != RGA_ROTATE_NONE)
+            need_process = true;
+
+        /* 旋转 90/270 时输出宽高对调 */
+        if (config.rotate == RGA_ROTATE_90 || config.rotate == RGA_ROTATE_270)
+            swap(output_para.width, output_para.height);
+    }
+
+    /* stride 按最终宽高计算: 虚宽 64 字节对齐，以满足不同硬件要求 */
+    output_para.hstride = ALIGN(output_para.width, 64);
+    output_para.vstride = ALIGN(output_para.height, 16);
+
+    if (!need_process)
+        return 0;
+
+#if OPENGL_SUPPORT
+    if (config.use_gpu) {
+        /* ModuleImageProcessor: EGL/GLES 图像处理, 输出与变换走参数系统 */
+        auto gpu = make_shared<ModuleImageProcessor>(output_para);
+        int64_t rotation = 0;
+        bool mirror = false, flip = false;
+        gpuTransform(config.rotate, rotation, mirror, flip);
+        ret = gpu->setParameter("transform",
+                                ParameterObject({{"rotation", rotation},
+                                                 {"mirror", mirror},
+                                                 {"flip", flip}}));
+        if (ret < 0)
+            return fail("image processor transform", ret);
+        ret = gpu->connectProducer(pl.raw_tail);
+        if (ret < 0)
+            return fail("image processor connect", ret);
+        ret = gpu->init();
+        if (ret < 0)
+            return fail("image processor init", ret);
+        pl.raw_tail = gpu;
+        return 0;
+    }
+#endif
+
+    /* ModuleRga: 2D 硬件加速的格式转换/缩放/旋转 */
+    auto rga = make_shared<ModuleRga>(output_para, config.rotate);
+    ret = rga->connectProducer(pl.raw_tail);
+    if (ret < 0)
+        return fail("rga connect", ret);
+    rga->setBufferCount(2);
+    ret = rga->init();
+    if (ret < 0)
+        return fail("rga init", ret);
+    pl.raw_tail = rga;
+    return 0;
+}
+
+#if AUDIO_SUPPORT
+/* --arecord: ALSA 采集 PCM -> ModuleAacEnc 编码, 结果供封装/推流输出使用。 */
+static int buildAudioCapture(const DemoConfig& config, Pipeline& pl)
+{
+    if (config.arecord_device.empty())
+        return 0;
+
+    SampleInfo info;
+    info.channels = 2;
+    info.fmt = SAMPLE_FMT_S16;
+    info.nb_samples = 1024;
+    info.sample_rate = 48000;
+
+    auto capture = make_shared<ModuleAlsaCapture>(config.arecord_device, info);
+    int ret = capture->init();
+    if (ret < 0)
+        return fail("alsa capture init", ret);
+
+    auto aac_enc = make_shared<ModuleAacEnc>();
+    ret = aac_enc->connectProducer(capture);
+    if (ret < 0)
+        return fail("aac encoder connect", ret);
+    ret = aac_enc->init();
+    if (ret < 0)
+        return fail("aac encoder init", ret);
+
+    pl.audio_source = capture;
+    pl.audio_tail = aac_enc;
+    return 0;
+}
+
+/* --aplay: 有本地采集时回放采集的 AAC, 否则解码输入源中的音频。 */
+static int attachAudioPlayback(const DemoConfig& config, Pipeline& pl)
+{
+    if (config.aplay_device.empty())
+        return 0;
+
+    shared_ptr<ModuleMedia> audio_producer = pl.audio_tail ? pl.audio_tail : pl.video_source;
+
+    auto aac_dec = make_shared<ModuleAacDec>();
+    int ret = aac_dec->connectProducer(audio_producer);
+    if (ret < 0)
+        return fail("aac decoder connect", ret);
+    ret = aac_dec->init();
+    if (ret < 0)
+        return fail("aac decoder init", ret);
+
+    auto playback = make_shared<ModuleAlsaPlayBack>(config.aplay_device);
+    ret = playback->connectProducer(aac_dec);
+    if (ret < 0)
+        return fail("alsa playback connect", ret);
+    playback->setSynchronize(pl.sync);
+    ret = playback->init();
+    if (ret < 0)
+        return fail("alsa playback init", ret);
+    return 0;
+}
+#endif
+
+/* 把音频(采集的 AAC 或输入源音频)接到支持音频的输出模块上。
+ * video_tail 是已连接的视频生产者; 与之相同时说明该连接已选中源的全部通道。 */
+static int connectAudioOutput(const DemoConfig& config, Pipeline& pl,
+                              const shared_ptr<ModuleMedia>& sink,
+                              const shared_ptr<ModuleMedia>& video_tail)
+{
+    if (!config.audio_enabled)
+        return 0;
+
+    shared_ptr<ModuleMedia> audio = pl.audio_tail ? pl.audio_tail : pl.video_source;
+    if (audio == video_tail)
+        return 0;
+
+    int ret = sink->connectProducer(audio);
+    if (ret < 0)
+        return fail("audio connect", ret);
+    return 0;
+}
+
+/* -f: 通过外部消费者把输入源的原始输出数据 dump 到文件。 */
+static int attachSourceDump(const DemoConfig& config, Pipeline& pl)
+{
+    if (config.dump_filename.empty())
+        return 0;
+
+    pl.dump_file = fopen(config.dump_filename.c_str(), "wb");
+    if (!pl.dump_file) {
+        ff_error("open dump file failed: %s\n", config.dump_filename.c_str());
+        return -errno;
+    }
+
+    FILE* fp = pl.dump_file;
+    pl.video_source->addExternalConsumer(
+        "source-dump",
+        [fp](const string&, int, const shared_ptr<MediaBuffer>& buffer) {
+            if (!buffer)
+                return;
+            auto video = dynamic_pointer_cast<VideoBuffer>(buffer);
+            if (buffer->getMediaBufferType() != BUFFER_TYPE_VIDEO
+                || v4l2fmtIsCompressed(video->getImagePara().v4l2Fmt))
+                dump_normalbuffer_to_file(video, fp);
+            else
+                dump_videobuffer_to_file(video, fp);
+        });
+    return 0;
+}
+
+/* 构建单个实例: 输入源 -> 视频处理链 -> 音频采集/dump 分支。 */
+static int buildPipeline(const DemoConfig& config, Pipeline& pl)
+{
+    /* -s: 创建管线共用的同步时钟, 供显示/回放/封装/推流模块使用 */
+    if (config.sync_mode != 0) {
+        pl.sync = make_shared<Synchronize>(SynchronizeType(config.sync_mode - 1));
+        pl.sync->setFirstFrameDuration(50000);
+    }
+
+    int ret = createVideoSource(config, pl);
+    if (ret < 0)
+        return ret;
+
+    ret = buildVideoChain(config, pl);
+    if (ret < 0)
+        return ret;
+
+#if AUDIO_SUPPORT
+    ret = buildAudioCapture(config, pl);
+    if (ret < 0)
+        return ret;
+#endif
+
+    return attachSourceDump(config, pl);
+}
+
+/* =========================================================================
+ * 3. 输出分支
+ * ========================================================================= */
+
+/* -d: DRM 显示。多实例时按网格把屏幕分格, 每个实例占一个格子。 */
+static int attachDrmDisplay(const DemoConfig& config, Pipeline& pl,
+                            const shared_ptr<ModuleMedia>& raw_tail,
+                            int index, int count)
+{
+    auto display = make_shared<ModuleDrmDisplay>();
+    display->setPlanePara(V4L2_PIX_FMT_NV12, config.drm_plane_id,
+                          PLANE_TYPE_OVERLAY_OR_PRIMARY, config.drm_zpos, 1,
+                          config.drm_conn_id);
+    display->setBufferCount(1);
+    int ret = display->connectProducer(raw_tail);
+    if (ret < 0)
+        return fail("drm display connect", ret);
+    display->setSynchronize(pl.sync);
+    ret = display->init();
+    if (ret < 0)
+        return fail("drm display init", ret);
+
+    int cols, rows;
+    gridLayout(count, cols, rows);
+    uint32_t plane_w = 0, plane_h = 0;
+    display->getPlaneSize(&plane_w, &plane_h);
+    const ImagePara input_para = display->getInputImagePara();
+    const uint32_t cell_w = plane_w / max(cols, 1);
+    const uint32_t cell_h = plane_h / max(rows, 1);
+    const uint32_t w = min(cell_w, input_para.width);
+    const uint32_t h = min(cell_h, input_para.height);
+    const uint32_t x = (cell_w - w) / 2 + (index % cols) * cell_w;
+    const uint32_t y = (cell_h - h) / 2 + (index / cols) * cell_h;
+
+    display->setWindowRect(x, y, w, h);
+    ff_info("drm window %d: (%u, %u) %ux%u\n", index, x, y, w, h);
+    return 0;
+}
+
+#if OPENGL_SUPPORT
+/* -x: 窗口(OpenGL)显示。 */
+static int attachWindowDisplay(Pipeline& pl,
+                               const shared_ptr<ModuleMedia>& raw_tail)
+{
+    auto display = make_shared<ModuleRendererVideo>();
+    int ret = display->connectProducer(raw_tail);
+    if (ret < 0)
+        return fail("window display connect", ret);
+    display->setSynchronize(pl.sync);
+    ret = display->init();
+    if (ret < 0)
+        return fail("window display init", ret);
+    return 0;
+}
+#endif
+
+/* -e: MPP 编码。返回编码后的流末端; 未启用编码时返回 raw_tail 本身,
+ * 使文件/推流等输出可以直接转发 RAW 或压缩数据。 */
+static int attachEncoder(const DemoConfig& config,
+                         const shared_ptr<ModuleMedia>& raw_tail,
+                         shared_ptr<ModuleMedia>& encoded_tail)
+{
+    encoded_tail = raw_tail;
+    if (!config.enc_enabled)
+        return 0;
+
+    auto enc = make_shared<ModuleMppEnc>(config.encode_type);
+    int ret = enc->connectProducer(raw_tail);
+    if (ret < 0)
+        return fail("encoder connect", ret);
+    enc->setBufferCount(8);
+    enc->setInputCachePoolSize(0);
+    enc->setDuration(0); /* 0 表示沿用输入时间戳 */
+    ret = enc->init();
+    if (ret < 0)
+        return fail("encoder init", ret);
+    encoded_tail = enc;
+    return 0;
+}
+
+/* -m: 写文件。默认 ModuleFileWriter; --use_ffmpeg_mux 时用 ModuleFFmpegMux
+ * (支持 mp4/mkv/flv/ts 等封装及网络协议输出)。 */
+static int attachFileOutput(const DemoConfig& config, Pipeline& pl,
+                            const shared_ptr<ModuleMedia>& tail)
+{
+    int ret;
+#if FFMPEG_SUPPORT
+    if (config.ffmpeg_mux) {
+        auto muxer = make_shared<ModuleFFmpegMux>(config.output_filename,
+                                                  config.ffmpeg_out_format);
+        ret = muxer->connectProducer(tail);
+        if (ret < 0)
+            return fail("ffmpeg mux video connect", ret);
+        ret = connectAudioOutput(config, pl, muxer, tail);
+        if (ret < 0)
+            return ret;
+        muxer->setSynchronize(pl.sync);
+        ret = muxer->init();
+        if (ret < 0)
+            return fail("ffmpeg mux init", ret);
+        return 0;
+    }
+#endif
+
+    auto writer = make_shared<ModuleFileWriter>(config.output_filename);
+    ret = writer->connectProducer(tail);
+    if (ret < 0)
+        return fail("file writer video connect", ret);
+    ret = connectAudioOutput(config, pl, writer, tail);
+    if (ret < 0)
+        return ret;
+    ret = writer->init();
+    if (ret < 0)
+        return fail("file writer init", ret);
+    return 0;
+}
+
+#if FFMPEG_SUPPORT
+/* --record: ModuleRecorder 分片录像, 按时间分片并可保留最近 N 个分片。 */
+static int attachRecorder(const DemoConfig& config, Pipeline& pl,
+                          const shared_ptr<ModuleMedia>& tail)
+{
+    if (config.record_pattern.empty())
+        return 0;
+
+    auto recorder = make_shared<ModuleRecorder>(config.record_pattern);
+    int ret = recorder->connectProducer(tail);
+    if (ret < 0)
+        return fail("recorder video connect", ret);
+    ret = connectAudioOutput(config, pl, recorder, tail);
+    if (ret < 0)
+        return ret;
+    if (config.record_segtime_ms > 0) {
+        ret = recorder->setSegmentLimit(config.record_segtime_ms,
+                                        ModuleRecorder::SEGMENT_DURATION_MS);
+        if (ret < 0)
+            return fail("recorder segment limit", ret);
+    }
+    if (config.record_keep > 0) {
+        ret = recorder->setRetainedSegments(config.record_keep);
+        if (ret < 0)
+            return fail("recorder retained segments", ret);
+    }
+    ret = recorder->init();
+    if (ret < 0)
+        return fail("recorder init", ret);
+    ff_info("record segments to: %s\n", config.record_pattern.c_str());
+    return 0;
+}
+#endif
+
+/* --port: 内置推流服务, 默认 RTSP, --push_type rtmp 切换 RTMP。 */
+static int attachPushServer(const DemoConfig& config, Pipeline& pl,
+                            const shared_ptr<ModuleMedia>& tail, int index)
+{
+    if (!config.push_enabled)
+        return 0;
+
+    string path = config.push_path.empty()
+                      ? "/live/" + to_string(index)
+                      : config.push_path;
+    int ret;
+
+    if (config.push_rtmp) {
+        auto rtmp_server = make_shared<ModuleRtmpServer>(path.c_str(), config.push_port);
+        ret = rtmp_server->connectProducer(tail);
+        if (ret < 0)
+            return fail("rtmp server video connect", ret);
+        ret = connectAudioOutput(config, pl, rtmp_server, tail);
+        if (ret < 0)
+            return ret;
+        rtmp_server->setBufferCount(0);
+        rtmp_server->setSynchronize(pl.sync);
+        ret = rtmp_server->init();
+        if (ret < 0)
+            return fail("rtmp server init", ret);
+    } else {
+        auto rtsp_server = make_shared<ModuleRtspServer>(path, config.push_port);
+        ret = rtsp_server->connectProducer(tail);
+        if (ret < 0)
+            return fail("rtsp server video connect", ret);
+        ret = connectAudioOutput(config, pl, rtsp_server, tail);
+        if (ret < 0)
+            return ret;
+        rtsp_server->setSynchronize(pl.sync);
+        ret = rtsp_server->init();
+        if (ret < 0)
+            return fail("rtsp server init", ret);
+    }
+
+    ff_info("start push stream: %s://<local ip>:%d%s\n",
+            config.push_rtmp ? "rtmp" : "rtsp", config.push_port, path.c_str());
+    return 0;
+}
+
+/* --rtmp_url: ModuleRtmpClient 以推流模式连接已有 RTMP 服务。 */
+static int attachRtmpPublish(const DemoConfig& config, Pipeline& pl,
+                             const shared_ptr<ModuleMedia>& tail)
+{
+    if (config.rtmp_url.empty())
+        return 0;
+
+    /* publish=0 表示推流输出 */
+    auto rtmp_client = make_shared<ModuleRtmpClient>(config.rtmp_url,
+                                                     ImagePara(), 0);
+    int ret = rtmp_client->connectProducer(tail);
+    if (ret < 0)
+        return fail("rtmp publish connect", ret);
+    rtmp_client->setSynchronize(pl.sync);
+    ret = rtmp_client->init();
+    if (ret < 0)
+        return fail("rtmp publish init", ret);
+    ff_info("rtmp client push to: %s\n", config.rtmp_url.c_str());
+    return 0;
+}
+
+/* --gb28181_user_id 等: GB28181 客户端注册并向服务器推流。 */
+static int attachGb28181(const DemoConfig& config, Pipeline& pl,
+                         const shared_ptr<ModuleMedia>& tail)
+{
+    if (!config.gb28181_enabled)
+        return 0;
+
+    auto gb28181 = make_shared<ModuleGB28181Client>(config.gb28181_user_id,
+                                                    "ffmedia");
+    int ret = gb28181->connectProducer(tail);
+    if (ret < 0)
+        return fail("gb28181 connect", ret);
+    gb28181->setSynchronize(pl.sync);
+    /* realm 未指定时按国标常见配置回落到服务器 ID。 */
+    const string& realm = config.gb28181_server_realm.empty()
+                              ? config.gb28181_server_id
+                              : config.gb28181_server_realm;
+    gb28181->setServerConfig(config.gb28181_server_id, realm,
+                             config.gb28181_server_ip,
+                             config.gb28181_server_port);
+    if (!config.gb28181_username.empty())
+        gb28181->setAuthenticationInfo(config.gb28181_username,
+                                       config.gb28181_password);
+    ret = gb28181->init();
+    if (ret < 0)
+        return fail("gb28181 init", ret);
+    return 0;
+}
+
+/* 挂接一个实例的全部输出分支:
+ * 显示与音频回放接 RAW 数据, 其余输出接编码结果(未编码时为 RAW 本身)。 */
+static int attachOutputs(const DemoConfig& config, Pipeline& pl,
+                         const shared_ptr<ModuleMedia>& raw_tail,
+                         int index, int display_count)
+{
+    int ret;
+
+    /* 1) 显示 */
+    if (config.drm_display) {
+        ret = attachDrmDisplay(config, pl, raw_tail, index, display_count);
+        if (ret < 0)
+            return ret;
+    }
+#if OPENGL_SUPPORT
+    else if (config.window_display) {
+        ret = attachWindowDisplay(pl, raw_tail);
+        if (ret < 0)
+            return ret;
+    }
+#endif
+
+    /* 2) 音频回放 */
+#if AUDIO_SUPPORT
+    ret = attachAudioPlayback(config, pl);
+    if (ret < 0)
+        return ret;
+#endif
+
+    /* 3) 编码: 其余输出分支挂到编码结果之后 */
+    shared_ptr<ModuleMedia> tail;
+    ret = attachEncoder(config, raw_tail, tail);
+    if (ret < 0)
+        return ret;
+
+    /* 4) 文件 / 分片录像 */
+    if (!config.output_filename.empty()) {
+        ret = attachFileOutput(config, pl, tail);
+        if (ret < 0)
+            return ret;
+    }
+#if FFMPEG_SUPPORT
+    ret = attachRecorder(config, pl, tail);
+    if (ret < 0)
+        return ret;
+#endif
+
+    /* 5) 推流服务 / RTMP 推流 / GB28181 */
+    ret = attachPushServer(config, pl, tail, index);
+    if (ret < 0)
+        return ret;
+    ret = attachRtmpPublish(config, pl, tail);
+    if (ret < 0)
+        return ret;
+    return attachGb28181(config, pl, tail);
+}
+
+/* =========================================================================
+ * 4. main
+ * ========================================================================= */
+
 namespace
 {
-volatile sig_atomic_t demo_signal_stop = 0;
-std::atomic_bool demo_running(true);
-std::atomic_bool demo_failed(false);
+volatile sig_atomic_t g_signal_stop = 0;
+atomic_bool g_running(true);
+atomic_bool g_failed(false);
 
 void stopDemo(int)
 {
-    demo_signal_stop = 1;
+    g_signal_stop = 1;
 }
 
-void onSourceStatus(const std::string& name, MediaStatus status)
+/* 输入源 EOS 时自动退出, 异常时标记失败 */
+void onSourceStatus(const string& name, MediaStatus status)
 {
-    ff_info("%s status changed to %d\n", name.c_str(),
-            static_cast<int>(status));
+    ff_info("%s status changed to %d\n", name.c_str(), (int)status);
     if (status == MediaStatus::EOS)
-        demo_running = 0;
+        g_running = false;
     else if (status == MediaStatus::ABNORMAL) {
-        demo_failed = true;
-        demo_running = 0;
+        g_failed = true;
+        g_running = false;
     }
 }
 }  // namespace
 
 int main(int argc, char** argv)
 {
-    DemoConfig original_config;
-    if (argc < 2 || parse_config(argc, argv, &original_config)) {
-        usage(argv);
+    DemoConfig config;
+    /* 解析失败时具体错误已经打印, 这里只提示查看帮助 */
+    if (parseConfig(argc, argv, config) != 0) {
+        ff_error("run '%s --help' to see the usage and examples\n", argv[0]);
         return 1;
     }
 
-    const int instance_count = std::max(1, original_config.instance_count);
-    common_source_module = nullptr;
-    std::unique_ptr<DemoData[]> instances(new DemoData[instance_count]);
-    bool setup_failed = false;
-    for (int i = 0; i < instance_count; ++i) {
-        memcpy(&instances[i].config, &original_config, sizeof(DemoConfig));
-        if (start_instance(&instances[i], i, instance_count) != 0) {
-            setup_failed = true;
-            break;
-        }
+    const int count = max(1, config.instance_count);
+    vector<Pipeline> instances((size_t)count);
+
+    ff_info("\n\n==================== demo ====================\n");
+
+    /* 1) 每个实例: 输入源 -> 解码 -> 缩放/转换 -> 音频采集 */
+    for (int i = 0; i < count; i++) {
+        DemoConfig instance_config = instanceConfig(config, i, count);
+        int ret = buildPipeline(instance_config, instances[i]);
+        if (ret < 0)
+            return 1;
+        instances[i].video_source->setMediaStatusChangeHooker(onSourceStatus);
     }
 
+    /* 2) 输出分支: 每个实例各挂一套 */
+    for (int i = 0; i < count; i++) {
+        DemoConfig output_config = instanceConfig(config, i, count);
+        int ret = attachOutputs(output_config, instances[i],
+                                instances[i].raw_tail, i, count);
+        if (ret < 0)
+            return 1;
+    }
+
+    /* 未启用任何输出分支时给出体验提示 */
+    if (!config.drm_display && !config.window_display
+        && config.output_filename.empty() && !config.push_enabled
+        && config.rtmp_url.empty() && !config.gb28181_enabled
+        && config.dump_filename.empty()
+#if FFMPEG_SUPPORT
+        && config.record_pattern.empty()
+#endif
+    ) {
+        ff_info(
+            "note: no output branch is enabled, nothing visible will happen.\n"
+            "      try '  %s %s -d 0' to display, or\n"
+            "          '  %s %s -e h264 -m out.mp4' to transcode and save.\n",
+            argv[0], config.input_source.c_str(), argv[0],
+            config.input_source.c_str());
+    }
+
+    /* 3) 启动: start() 会递归启动下游模块 */
     signal(SIGINT, stopDemo);
     signal(SIGTERM, stopDemo);
 
-    if (!setup_failed) {
-        if (common_source_module) {
-            common_source_module->setMediaStatusChangeHooker(onSourceStatus);
-            common_source_module->start();
-            common_source_module->dumpPipe();
-        } else {
-            for (int i = 0; i < instance_count; ++i) {
-                auto& instance = instances[i];
-                if (!instance.source_module)
-                    continue;
-                instance.source_module->setMediaStatusChangeHooker(
-                    onSourceStatus);
-                instance.source_module->start();
-                instance.source_module->dumpPipe();
-                if (instance.source_audio_module) {
-                    instance.source_audio_module->start();
-                    instance.source_audio_module->dumpPipe();
-                }
-            }
-        }
-
-        while (demo_running.load() && !demo_signal_stop)
-            sleep(1);
-
-        // Allow downstream queues to consume the final source buffers on EOS,
-        // but do not delay an explicit interrupt.
-        if (!demo_signal_stop)
-            usleep(500000);
-    }
-
-    if (common_source_module) {
-        common_source_module->stop();
-        common_source_module->dumpPipeSummary();
-        common_source_module.reset();
-    } else {
-        for (int i = 0; i < instance_count; ++i) {
-            auto& instance = instances[i];
-            if (instance.source_audio_module) {
-                instance.source_audio_module->stop();
-                instance.source_audio_module->dumpPipeSummary();
-            }
-            if (instance.source_module) {
-                instance.source_module->stop();
-                instance.source_module->dumpPipeSummary();
-            }
+    for (auto& instance : instances) {
+        instance.video_source->start();
+        instance.video_source->dumpPipe();
+        if (instance.audio_source) {
+            instance.audio_source->start();
+            instance.audio_source->dumpPipe();
         }
     }
 
-    for (int i = 0; i < instance_count; ++i) {
-        if (instances[i].file_data) {
-            fclose(instances[i].file_data);
-            instances[i].file_data = nullptr;
+    /* 4) 等待结束: --duration 到时自动停止, 本地文件 EOS 自动退出,
+     *    网络流用 Ctrl+C 停止 */
+    const time_t deadline = config.duration_sec > 0
+                                ? time(nullptr) + config.duration_sec
+                                : 0;
+    while (g_running.load() && !g_signal_stop
+           && (deadline == 0 || time(nullptr) < deadline))
+        sleep(1);
+    if (!g_signal_stop)
+        usleep(500000); /* 让下游消费完最后的缓冲 */
+
+    /* 5) 停止: 并发停止所有输入源。stop() 会级联停止下游模块, 串行停止时
+     *    先停的实例会停掉共享下游(多实例输出), 导致其余实例的输出缓冲
+     *    滞留在队列中, 拖慢整个退出流程。 */
+    {
+        vector<thread> stop_threads;
+        for (auto& instance : instances) {
+            if (instance.audio_source)
+                stop_threads.emplace_back(
+                    [&instance]() { instance.audio_source->stop(); });
+            if (instance.video_source)
+                stop_threads.emplace_back(
+                    [&instance]() { instance.video_source->stop(); });
+        }
+        for (auto& t : stop_threads) {
+            if (t.joinable())
+                t.join();
         }
     }
 
-    return setup_failed || demo_failed.load() ? 1 : 0;
+    for (auto& instance : instances) {
+        if (instance.audio_source)
+            instance.audio_source->dumpPipeSummary();
+        if (instance.video_source)
+            instance.video_source->dumpPipeSummary();
+        if (instance.dump_file) {
+            fclose(instance.dump_file);
+            instance.dump_file = nullptr;
+        }
+    }
+
+    return g_failed.load() ? 1 : 0;
 }

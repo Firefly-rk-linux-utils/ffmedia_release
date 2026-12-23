@@ -26,14 +26,14 @@ FFMedia 的主要特点：
 | VI 输入 | `Camera` | UVC、MIPI CSI 摄像头采集 |
 | VI 输入 | `RTSP Client`、`RTMP Client` | 网络拉流或推流输入 |
 | VI 输入 | `File Reader`、`Memory Reader` | 文件、裸流和应用内存输入 |
-| VI 输入 | `FFmpeg Demux` |  文件、网络流和设备输入 |
+| VI 输入 | `FFmpeg Demux` | 使用 FFmpeg 读取文件、网络流和设备输入 |
 | VI 输入 | `Alsa Capture` | ALSA 音频采集 |
 | VP 处理 | `MppDec`、`MppEnc` | H.264、H.265、MJPEG、VP8、VP9、MPEG 等视频硬件编解码 |
 | VP 处理 | `RGA` | 合成、缩放、裁剪、旋转和像素格式转换 |
 | VP 处理 | `Video Stack` | 多路视频拼接后输出 |
 | VP 处理 | `AacDec`、`AacEnc` | AAC 音频编解码 |
 | VP 处理 | `Inference` | 基于 RKNN 的模型推理 |
-| VP 处理 | `ImageProcessor` | 合成、缩放、裁剪、旋转和像素格式转换 |
+| VP 处理 | `ImageProcessor` | GLES/EGL 图像处理及显示前处理 |
 | VO 输出 | `DRM Display`、`Renderer Video` | DRM/KMS 或窗口后端显示 |
 | VO 输出 | `File Writer`、`FFmpeg Mux` | 文件、裸流和网络封装输出 |
 | VO 输出 | `RTSP Server`、`RTMP Server`、`GB28181 Client` | 网络服务、推流和 GB28181 输出 |
@@ -64,7 +64,10 @@ Camera / File / RTSP / Memory
 及 [docs/module_media.md](docs/module_media.md)。
 需要快速运行现成管线时，可使用 C++ 的 `examples/demo/ffmedia.cpp` 或 Python 的
 `examples/demo/ffmedia.py` 参数 CLI，入口说明见
-[examples/demo/Readme.md](examples/demo/Readme.md)。
+[examples/demo/Readme.md](examples/demo/Readme.md)。发布包同时提供两个预编译命令行程序：
+`bin/ffmedia`（参数 CLI，自带 `$ORIGIN` 运行库搜索路径，可直接运行）与
+`bin/demo`（通用 Demo，场景命令见 [examples/demo/Readme.md](examples/demo/Readme.md) 第 5 章，
+需要 `LD_LIBRARY_PATH` 指向 `lib/aarch64-linux-gnu`）。
 
 ## 软件框架
 
@@ -165,7 +168,7 @@ ffmedia的api详细文档：[docs/ffmedia_api.md](docs/ffmedia_api.md)
 
 ```bash
 export FFMEDIA_LOG_LEVEL=3
-LD_LIBRARY_PATH="$PWD/lib" ./bin/ffmedia run ...
+LD_LIBRARY_PATH="$PWD/lib/aarch64-linux-gnu" ./bin/ffmedia run ...
 ```
 
 将日志追加写入文件可设置 `FFMEDIA_LOG_OUTPUT`：
@@ -173,7 +176,7 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/ffmedia run ...
 ```bash
 export FFMEDIA_LOG_LEVEL=2
 export FFMEDIA_LOG_OUTPUT=/tmp/ffmedia.log
-LD_LIBRARY_PATH="$PWD/lib" ./bin/ffmedia run ...
+LD_LIBRARY_PATH="$PWD/lib/aarch64-linux-gnu" ./bin/ffmedia run ...
 ```
 
 输出文件以追加方式打开；如果路径为空、文件无法打开或未设置该变量，日志继续输出到

@@ -367,6 +367,18 @@ API 的一部分。请参阅 [ModuleMedia 派生模块开发指南](module_media
 回调应快速返回；耗时任务应移交应用自己的线程或队列。除头文件明确说明外，模块对象不可复制，
 应通过 `std::shared_ptr` 和 `makeMediaModule()` 管理生命周期。
 
+### 日志级别与输出
+
+框架日志由 `base/ff_log.h` 实现，默认级别为 INFO。加载库时通过以下环境变量控制：
+
+- `FFMEDIA_LOG_LEVEL`（或小写 `ff_log_level`）：`0` ERROR、`1` WARN、`2` INFO、
+  `3` DEBUG、`4` VERBOSE。排查连接失败、丢帧或缓冲池耗尽时可设为 `3` 或 `4`
+  打开框架的诊断日志。
+- `FFMEDIA_LOG_OUTPUT`：日志重定向到的文件路径，默认输出到 stdout。
+
+进程内也可以直接修改全局变量 `ff_log_level`（`base/ff_log.h` 中声明）；
+`demo/ffmedia` 命令行工具提供等价的 `--log-level N` 与 `--quiet` 选项。
+
 ## 公共数据缓冲
 
 ### MediaBuffer
@@ -587,7 +599,8 @@ ALSA 音频采集源。
 | `setProcessStatus(DATA_PROCESS_STATUS status)` / `getProcessStatus()` | 设置/获取处理状态。 |
 | `init()` | 初始化内存源。 |
 
-注意：该类重载 `setBufferCount(uint16_t)` 为空实现，缓冲数量不由外部设置。
+注意：构造时默认输出池为 1 个 buffer；可通过继承的 `setBufferCount()` 或
+`buffer-count` 参数在 `init()` 前调整。
 
 ### ModuleAppSource / ModuleAppProcessor
 
@@ -615,6 +628,7 @@ ALSA 音频采集源。
 | API | 说明 |
 | --- | --- |
 | `ModuleAppSource(channels, options)` | 创建应用输入源并发布一个或多个媒体通道。 |
+| `init()` | 校验发布通道并创建外部缓冲池；`channels` 为空时返回 `-EINVAL`。必须在 `submit()` 前调用。 |
 | `submit(frame, timeout_ms, ticket)` | 提交外部帧；成功接收返回 0。 |
 | `submit(buffer, channel_id, timeout_ms, ticket)` | 提交已有 `MediaBuffer`。 |
 | `wait(ticket, timeout_ms)` | 等待该帧被全部下游释放；保留最近 1024 个尚未 wait 的完成结果。 |
@@ -699,7 +713,7 @@ RTSP 客户端输入源，支持 UDP、TCP、多播。
 
 | API | 说明 |
 | --- | --- |
-| `ModuleVideoStack(const std::string& module_name, int width, int height, float fps)` | 构造指定输出尺寸和帧率的视频拼接模块。 |
+| `ModuleVideoStack(const std::string& module_name = "ModuleVideoStack", int width = 1920, int height = 1080, float fps = 30.0f)` | 构造指定输出尺寸和帧率的视频拼接模块。 |
 | `setModuleStackParams(MediaChannelId input_id, const ImageCrop& stack_params)` | 按输入通道 ID 设置拼接区域，并在内部创建或更新对应的 `MediaChannelRequirement`；宽或高为 `0` 时禁用该通道并将其上一次有效区域恢复为背景色。 |
 | `init()` | 初始化拼接输出缓冲。 |
 
@@ -741,7 +755,7 @@ AAC 音频编码模块。
 | `setBitrate(int bitrate)` / `getBitrate()` | 设置/获取码率。 |
 | `setAfterburner(int afterburner)` / `getAfterburner()` | 设置/获取 afterburner。 |
 | `setEldSbr(int eld_sbr)` / `getEldSbr()` | 设置/获取 ELD SBR。 |
-| `setVbr(int vbr)` / `gerVbr()` | 设置/获取 VBR 参数。 |
+| `setVbr(int vbr)` / `getVbr()` | 设置/获取 VBR 参数。历史版本的方法名拼写为 `gerVbr()`，为兼容保留别名；新代码请使用 `getVbr()`。 |
 | `init()` | 初始化 AAC 编码器。 |
 
 输入参数限制见头文件注释：`SampleFormat` 支持 `SAMPLE_FMT_S16`、`SAMPLE_FMT_NONE`；采样率支持 96000 到 8000 等常见值；通道数 `1~8`。
@@ -767,7 +781,8 @@ MPP 视频解码模块，支持 MPEG1、MPEG2、MPEG4、H264、H265、MJPEG、VP
 
 角色：处理组件，输入压缩视频码流，输出解码后的图像帧。
 
-输出 buffer 数量由调用方在 `init()` 前通过继承的 `setBufferCount()` 配置。框架不会根据
+输出 buffer 数量由调用方在 `init()` 前通过继承的 `setBufferCount()` 配置，默认输出池为
+10 个 buffer。框架不会根据
 H.264/H.265 类型自动提升数量或设置 codec 专用下限；调用方应结合码流参考帧需求、下游
 持有时长和 fanout 选择池大小。
 
@@ -785,10 +800,11 @@ MPP 视频编码模块，支持 H264、H265、MJPEG。
 
 | API | 说明 |
 | --- | --- |
-| `ModuleMppEnc(media_codec_t type, int fps = 30, ...)` / `ModuleMppEnc(EncodeType type, const ImagePara& input_para = ImagePara(), ...)` | 构造视频编码器；支持 H264、H265、MJPEG，推荐使用 `media_codec_t`，并保留 `EncodeType` 兼容接口。`media_codec_t` 接口的输入图像参数由匹配输入通道自动配置。 |
+| `ModuleMppEnc(media_codec_t type = MEDIA_CODEC_VIDEO_H265, int fps = 30, int gop = 60, int bps = 2048, EncodeRcMode mode = ENCODE_RC_MODE_CBR, float quality_scale = 0.8f, EncodeProfile profile = ENCODE_PROFILE_HIGH)` / `ModuleMppEnc(EncodeType type, const ImagePara& input_para = ImagePara(), ...)` | 构造视频编码器；支持 H264、H265、MJPEG，推荐使用 `media_codec_t`，并保留 `EncodeType` 兼容接口。注意省略 `type` 时默认编码 **H265**；`media_codec_t` 接口的输入图像参数由匹配输入通道自动配置。 |
 | `setDuration(int64_t duration)` | 设置输出时间戳间隔，单位微秒；小于等于 `0` 时使用输入时间戳。默认为0。 |
 | `changeEncodeParameter(media_codec_t type, ...)` | 停止状态下修改编码类型、帧率、GOP、码率、码控模式、质量系数和 profile。调用后需重新初始化模块。 |
 | `setIntraRefresh(bool intra_refresh, int refresh_mode, int refresh_num)` | 设置帧内刷新；`refresh_mode` 为 `0` 行刷新、`1` 列刷新。停止状态下存在编码器时立即下发，运行中在下一帧编码前应用。 |
+| `setSplit(uint32_t split_mode, uint32_t split_arg, uint32_t split_out)` | 设置 H.264/H.265 slice 分片（低延迟分片输出）；`split_mode` 为 `0` 关闭、`1` 按字节、`2` 按 CTU，`split_arg` 为按字节时的最大分片大小或按 CTU 时的 CTU 数量，`split_out` 为输出模式位（`1` 低延迟、`2` 携带 segment 信息）。运行中变更在下一帧编码前下发。参数路径 `split/mode`、`split/arg`、`split/out` 见 [模块参数系统](ffmedia_parameters.md)。 |
 | `setSeiUserData(const std::vector<uint8_t>& payload, const std::vector<uint8_t>& uuid = {})` | 设置后续编码帧携带的自定义 unregistered SEI 用户数据；`payload` 不含 SEI 头，`uuid` 为空时使用 MPP 默认 UUID，否则必须为 16 字节。每次调用会替换后续帧配置，空 `payload` 表示清除当前自定义数据。 |
 | `setIdrFrame()` | 设置下一帧为关键帧（IDR）。 |
 | `setOutputTimeOut(int timeout_ms)` | 设置取编码输出超时时间。 |
@@ -900,7 +916,8 @@ NPU 调度核心 `NPU_SCHEDULER_CORE`：
 | `inference(std::shared_ptr<MediaBuffer> input_buffer)` | 初始化后手动执行一次推理。 |
 | `init()` | 初始化模型和预处理链路。 |
 
-注意：该类重载 `setBufferCount(uint16_t)` 为空实现。参数路径 `input/*`、`model/*` 和
+注意：构造时默认输出池为 1 个 buffer，可通过 `setBufferCount()` 或 `buffer-count` 参数
+调整。参数路径 `input/*`、`model/*` 和
 `interval` 见 [模块参数系统](ffmedia_parameters.md)。
 
 ## vo 输出模块
@@ -974,7 +991,7 @@ DRM 显示输出模块。
 | `setPlaneRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h)` | 设置图层位置和大小。 |
 | `setWindowRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h)` | 设置图层内窗口位置和大小。 |
 | `setImageRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h)` | 设置输入图像显示区域。 |
-| `setPlaneDisplayMode(DrmDisplayPlane::PLANE_DISPLAY_MODE mode)` | 初始化后设置图层显示模式。 |
+| `setPlaneDisplayMode(DrmDisplayPlane::PLANE_DISPLAY_MODE mode)` | 设置图层显示模式。建议在 `init()` 前调用；运行期也可切换，但切出单窗口模式时会删除已导入的 FB（已显示画面会被回收），多路画面布局切换应在停止状态下进行。 |
 | `setDrmSyncEnabled(bool enabled)` / `isDrmSyncEnabled()` | 设置/获取单窗口输出是否在提交帧后等待 DRM vblank。多窗口模式不使用此模块级开关。 |
 | `getPlaneSize(uint32_t* w, uint32_t* h)` / `getWindowSize(uint32_t* w, uint32_t* h)` | 获取图层/窗口大小。 |
 | `getScreenResolution(uint32_t* w, uint32_t* h)` | 获取屏幕分辨率。 |
@@ -1003,6 +1020,7 @@ DRM 显示输出模块。
 | `setAudioParameter(int channel_count, int bit_per_sample, int sample_rate, media_codec_t type, SampleFormat sample_fmt = SAMPLE_FMT_NONE)` | 初始化前设置音频参数。 |
 | `setExtraBuffer(const std::shared_ptr<MediaBuffer>& extra_buffer)` | 初始化前设置媒体参数及附加数据。 |
 | `setInputBuffer(const std::shared_ptr<MediaBuffer>& input_buffer)` | 初始化后手动输入媒体数据。 |
+| `flush()` | 刷新交错队列并写入封装器缓存；应在对象初始化之后调用。手动 `setInputBuffer()` 注入的场景在结束时应调用，避免尾部数据滞留导致文件收尾不完整。 |
 | `init()` | 初始化输出封装器并准备写入；未手动配置的音视频轨道从输入通道读取参数和附加数据。 |
 
 角色：输出消费者，输入编码后的音视频包并封装输出。
@@ -1187,7 +1205,7 @@ RTMP 服务器输出模块。
 
 | API | 说明 |
 | --- | --- |
-| `ModuleRtmpServer(const char* path, int port)` | 构造 RTMP 推流服务。 |
+| `ModuleRtmpServer(const char* path = "/live", int port = 1935)` | 构造 RTMP 推流服务。 |
 | `ModuleRtmpServer(const ImagePara& para, const char* path, int port)` | 指定视频参数构造 RTMP 推流服务。 |
 | `setMaxClientCount(int count)` / `getMaxClientCount()` | 设置/获取最大客户端连接数。 |
 | `getCurClientCount()` | 获取当前客户端连接数。 |
@@ -1206,10 +1224,12 @@ RTSP 服务器模块，支持 TCP 和 UDP 推流。一个实例可直接连接�
 
 | API | 说明 |
 | --- | --- |
-| `ModuleRtspServer(const std::string& path, int port)` | 构造 RTSP 服务轨道。 |
+| `ModuleRtspServer(const std::string& path = "/live", int port = 554)` | 构造 RTSP 服务轨道。 |
 | `ModuleRtspServer(const ImagePara& para, const std::string& path, int port)` | 指定视频参数构造 RTSP 服务轨道。 |
 | `setExtraBuffer(const std::shared_ptr<MediaBuffer>& extra_buffer)` | 设置媒体参数及附加数据，并创建媒体轨道。 |
 | `setAuthInfo(const std::string& realm, const std::string& username, const std::string& password)` | 初始化前设置身份认证信息。 |
+| `setRtpQueueLen(int video_queue_len, int audio_queue_len)` | 设置视频/音频 RTP 打包队列长度（默认视频 4000、音频 80，钳位 `8..65535`）。一帧最多打包 `queue_len-1` 个 RTP 包；推超大帧（如 4K MJPEG）出现截断丢包时应增大该值。`init()` 后调用会立即重建队列，重建瞬间可能丢帧。参数路径 `rtp/video-queue-len`、`rtp/audio-queue-len` 为 RUNTIME 参数。 |
+| `getRtpQueueLen(int& video_queue_len, int& audio_queue_len)` | 获取当前视频/音频 RTP 打包队列长度。 |
 | `init()` | 初始化 RTSP 服务；未调用 `setExtraBuffer()` 时从输入通道创建音视频轨道并读取附加数据。 |
 
 别名：`ModuleRtspServerVideoTrack`。
@@ -1227,7 +1247,16 @@ Python 绑定由 `module/pymodule.cpp` 提供，名称通常与 C++ API 一致�
   仅能在 `start()` 前设置并返回设置结果。
 - `setOutputDataCallback()`、`setStatusChangeCallback()` 已不再导出。
 - `addExternalConsumer(name, callback)` 只接收名称和一个三参数媒体回调，并返回外部消费模块。
-- `setProductor()` 仍是兼容接口但不返回连接结果；新代码使用 `connectProducer()`。
+- `setProductor()` 仍是兼容接口：单参重载不返回结果，双参重载与 `connectProducer()` 一样返回
+  连接结果（负 errno 表示失败）；新代码建议使用 `connectProducer()`。
+- 参数系统的 `setParameter()` 接受 Python 枚举成员（如 `ff.MEDIA_CODEC_VIDEO_H264`）、
+  `bool/int/float/str`、`dict`（对象参数）以及 `ParameterValue`/`ParameterObject`；
+  也可使用 `setParameterFromString()` 的字符串形式。
+- `ff_pymedia.__version__` 为 SDK 版本字符串；`ffmedia_module_abi_version()` 返回
+  Module ABI 版本；`ffmedia_glibcxx_use_cxx11_abi()` 返回 libstdc++ C++11 ABI 标志。
+- `MEDIA_CHANNEL_ID_ANY` 与 `MEDIA_CHANNEL_ID_DEFAULT` 已导出为模块级常量，
+  供 `MediaChannelSelection` 使用。
+- `ModuleAacEnc` 的 VBR 读取接口为 `getVbr()`；历史拼写 `gerVbr()` 仍作为兼容别名导出。
 - 当前 `ff_pymedia` 未导出 `ModuleAppSource`、`ModuleAppProcessor`、`AppFrame` 和应用处理回调类型；
   应用注入/回调处理节点请使用 C++ API，或通过已导出的 `ModuleMemReader` 和普通 Hook 接口实现。
 - `ModuleGB28181Client` 当前 Python 绑定只导出服务器、认证、设备、NAT 和保活配置；SIP/RTP/TLS

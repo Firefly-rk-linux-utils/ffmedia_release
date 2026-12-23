@@ -250,7 +250,7 @@ binding 行为：
 | 路径 | 类型 | 默认值/范围 | 生命周期 | 使用时机 |
 | --- | --- | --- | --- | --- |
 | `source/uri` | STRING | 空 | RECONFIGURE | 输入文件、设备或网络 URI |
-| `source/loop` | INTEGER | `1`，`0..INT_MAX`；0 禁止循环 | RECONFIGURE | 配置循环播放次数 |
+| `source/loop` | INTEGER | `1`，`-1..INT_MAX`；0 或 1 只读一遍，N>1 读 N 遍，负数无限循环 | RECONFIGURE | 配置循环播放次数 |
 | `input-format` | STRING | 空 | RECONFIGURE | FFmpeg demuxer 短名称；空为自动探测 |
 | `ffmpeg/options` | STRING | 空 | RECONFIGURE | `key=value,key2=value2` 形式的 AVDictionary |
 | `video-input/*` | OBJECT | 图像字段默认 0，尺寸 `0..16384`，步幅 `0..32768` | RECONFIGURE | 使用 FFmpeg 视频设备输入时指定格式；压缩必须为 `Linear` |
@@ -280,9 +280,9 @@ binding 行为：
 | 路径 | 类型 | 默认值/范围 | 生命周期 | 使用时机 |
 | --- | --- | --- | --- | --- |
 | `source/url` | STRING | 空 | RECONFIGURE | RTMP URL |
-| `source/publish` | BOOLEAN | `true` | RECONFIGURE | true 为发布，false 为拉流 |
+| `source/publish` | BOOLEAN | `true` | RECONFIGURE | true 为拉流（作为管线 root 源），false 为推流（作为编码输出的消费者） |
 | `video-input/*` | OBJECT | 图像字段默认 0 | RECONFIGURE | 发布视频时指定格式；输入 fourcc 仅支持 `V4L2_PIX_FMT_H264` 或 `V4L2_PIX_FMT_HEVC` |
-| `timeout/seconds` | INTEGER | `0`，`0..3600` s | RUNTIME | 超时整数部分 |
+| `timeout/seconds` | INTEGER | `3`，`0..3600` s | RUNTIME | 超时整数部分 |
 | `timeout/microseconds` | INTEGER | `0`，`0..999999` us | RUNTIME | 超时小数部分 |
 
 ### ModuleRtspClient
@@ -346,7 +346,7 @@ binding 行为：
 | `encode/codec` | INTEGER enum | `h265`；h264、h265、mjpeg | RECONFIGURE | 编码格式 |
 | `encode/fps` | INTEGER | `30`，`1..1000` fps | RUNTIME | 编码帧率 |
 | `encode/gop` | INTEGER | `60`，`0..100000` 帧 | RUNTIME | I 帧间隔 |
-| `encode/bitrate` | INTEGER | `2048`，`0..200000`（schema unit 为 bps） | RUNTIME | 目标码率；MPP backend 当前将该值乘以 1024 传给码控，历史配置通常按 Ki-bit/s 使用 |
+| `encode/bitrate` | INTEGER | `2048`，`0..200000` Kbit/s | RUNTIME | 目标码率，按 Ki-bit/s 计；MPP backend 将该值乘以 1024 传给码控（2048 即约 2.1 Mbit/s） |
 | `encode/rc-mode` | INTEGER enum | `cbr`；cbr、vbr、fixqp、avbr | RUNTIME | 码率控制模式 |
 | `encode/quality` | DOUBLE | `0.8`，`0..1` | RUNTIME | 相对质量 |
 | `encode/profile` | INTEGER enum | `high`；baseline、main、high | RUNTIME | 编码 profile |
@@ -476,7 +476,7 @@ binding 行为：
 | `recording/mode` | INTEGER enum | `continuous` (0)；`continuous..event` | IMMEDIATE | 连续录像或事件触发录像 |
 | `recording/segment-duration-ms` | INTEGER | `0`，`0..INT64_MAX` | RUNTIME / IMMEDIATE | 自动按时间分片；0 禁用 |
 | `recording/segment-size-bytes` | INTEGER | `0`，`0..INT64_MAX` | RUNTIME / IMMEDIATE | 按包 active size 估算并触发分片；0 禁用 |
-| `recording/retained-segments` | INTEGER | `0`，`0..UINT32_MAX` | NEXT_START | 保留的已关闭分片数；0 不按数量删除 |
+| `recording/retained-segments` | INTEGER | `0`，`0..INT64_MAX` | NEXT_START | 保留的已关闭分片数；0 不按数量删除 |
 | `recording/storage-quota-bytes` | INTEGER | `0`，`0..INT64_MAX` | NEXT_START | 已关闭分片总大小配额；0 不限制 |
 | `recording/event-pre-ms` | INTEGER | `0`，`0..INT64_MAX` | RUNTIME / IMMEDIATE | EVENT 模式触发前缓存时长 |
 | `recording/event-post-ms` | INTEGER | `0`，`0..INT64_MAX` | RUNTIME / IMMEDIATE | EVENT 模式触发后录制时长 |
@@ -527,6 +527,8 @@ binding 行为：
 | `authentication/realm` | STRING | 空 | RUNTIME（只写） | 认证域 |
 | `authentication/username` | STRING | 空 | RUNTIME（只写） | 用户名 |
 | `authentication/password` | STRING | 空 | RUNTIME（只写） | 密码 |
+| `rtp/video-queue-len` | INTEGER | `4000`，`8..65535` | RUNTIME | 每帧最多打包 `queue_len-1` 个 RTP 包；超大帧（如 4K MJPEG）需增大，否则截断丢包；修改后立即重建队列 |
+| `rtp/audio-queue-len` | INTEGER | `80`，`8..65535` | RUNTIME | 音频 RTP 包队列长度；修改后立即重建队列 |
 
 ### ModuleGB28181Client
 
@@ -571,6 +573,7 @@ binding 行为：
 | --- | --- | --- |
 | `ModuleAacDec` | `0 / audio-aac` | 音频，`MEDIA_CODEC_AUDIO_AAC` |
 | `ModuleAacEnc` | `0 / audio-pcm` | PCM 音频；通道样本格式要求 `SAMPLE_FMT_S16` |
+| `ModuleAlsaPlayBack` | `0 / pcm` | PCM 音频（`ModuleAlsaCapture` 直连或解码后 PCM） |
 | `ModuleMppDec` | `0 / compressed-video` | MPEG-1/2/4、H.264、H.265、VP8、VP9、MJPEG |
 | `ModuleMppEnc`、`ModuleRga`、`ModuleDrmDisplay`、`ModuleRendererVideo` | `0` | 原始视频 |
 | `ModuleImageProcessor` | `main-video`（主输入）及动态 `blend-*` | 原始视频 |
@@ -633,7 +636,9 @@ processor->setParameter("transform", {
 ## Python 使用建议
 
 Python 绑定模块名为 `ff_pymedia`。`MediaParameter.setParameter()` 接受 Python 的
-`bool`、`int`、`float`、`str`、`dict`、`ParameterValue` 或 `ParameterObject`；`dict` 的
+`bool`、`int`、`float`、`str`、`dict`、`ParameterValue` 或 `ParameterObject`，以及
+本模块导出的枚举常量（如 `ff.MEDIA_CODEC_VIDEO_H264`，按其整数值参与转换）；
+`dict` 的
 键必须是字符串，并会递归转换为参数对象。查询和读取失败会抛出 `KeyError`（未知路径）
 或 `ValueError`（类型、范围、状态等错误），写入接口返回负 errno，调用方应检查返回值。
 

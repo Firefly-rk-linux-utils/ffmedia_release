@@ -6,7 +6,6 @@
 #include <module/ffmedia_abi.hpp>
 #include <module/module_app.hpp>
 #include <module/module_media.hpp>
-#include <base/media_capabilities.hpp>
 #include <base/media_metrics.hpp>
 
 #include <module/vi/module_cam.hpp>

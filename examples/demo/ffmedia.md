@@ -17,7 +17,7 @@
 可以使用已提供预编译程序，可直接运行：
 
 ```bash
-LD_LIBRARY_PATH="$PWD/lib" ./bin/ffmedia --help
+LD_LIBRARY_PATH="$PWD/lib/aarch64-linux-gnu" ./bin/ffmedia --help
 ```
 
 也可使用发布 SDK 根目录的 `CMakeLists.txt` 重新编译 CLI：
@@ -25,7 +25,7 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/ffmedia --help
 ```bash
 cmake -S . -B build -DENABLE_TESTS=OFF
 cmake --build build --target ffmedia -j
-LD_LIBRARY_PATH="$PWD/lib" ./build/ffmedia --help
+LD_LIBRARY_PATH="$PWD/lib/aarch64-linux-gnu" ./build/ffmedia --help
 ```
 
 下文的 `./build/ffmedia` 均可替换为发布 SDK 的 `./bin/ffmedia`。
@@ -368,7 +368,8 @@ CLI 会把图像参数中的整数型 `format` 和 `pixel-format` 识别为 V4L2
 - `image-processor` 的 `transform/rotation` 直接使用顺时针角度，当前支持 `0`、`90`、`180`、`270`，该参数不是枚举。
 - `rga` 的 `rotation` 没有角度枚举名，当前 `0..5` 中旋转 90° 应写 `1`，不能写 `90`。
 - `mpp-dec` 的 `output/compression` 没有枚举名，必须写 `0` 或 `1`，不能写 `linear`。
-- `mpp-enc` 的 `encode/codec` 当前应写 codec 数值，例如 H.264 写 `5`。
+- `mpp-enc` 的 `encode/codec` 支持枚举名 `h264`、`h265`、`mjpeg`，也兼容历史写法
+  的 codec 数值（H.264 为 `5`，H.265 为 `6`）；推荐使用名称。
 
 `ffmpeg-mux` 的 `destination/format=mp4` 是容器格式字符串，音频参数中的采样 `format` 也
 不是 V4L2 像素格式，不会经过上述转换。
@@ -494,6 +495,18 @@ Trace 只影响 `ffmedia` Demo，不改变公共模块 ABI。模块指标来自
 - `--trace-local-latency MODULE`：输出指定模块的本地时钟延迟，可以重复指定多个模块。根模块在
   
   生产帧时测量，其他模块在消费帧时测量，计算当前时刻与帧 PTS 的差值。
+
+### 日志级别
+
+框架日志默认为 INFO 级别。`run` 子命令支持按次调整，无需设置环境变量：
+
+```text
+--log-level LEVEL    0=ERROR 1=WARN 2=INFO 3=DEBUG 4=VERBOSE
+--quiet              等价于 --log-level 0，抑制 ERROR 以下输出
+```
+
+等价的环境变量为 `FFMEDIA_LOG_LEVEL`（或小写 `ff_log_level`），日志文件重定向使用
+`FFMEDIA_LOG_OUTPUT=path`。连接失败、丢帧或缓冲池耗尽的排查建议使用 `--log-level 3`。
 
 示例：
 
@@ -627,7 +640,7 @@ LD_LIBRARY_PATH=./build ./build/ffmedia run \
   -m display=drm-display \
   -m encoder=mpp-enc \
   -m record=file-writer \
-  -p 'source:source{uri=/data/input.mp4;loop=0}' \
+  -p 'source:source{uri=/data/input.mp4;loop=-1}' \
   -p 'decoder:output{format=NV12;compression=0}' \
   -p 'encoder:encode{codec=5;fps=30;gop=60}' \
   -p 'record:path=/data/output.h264' \
@@ -672,7 +685,7 @@ LD_LIBRARY_PATH=./build ./build/ffmedia run \
   -m decoder=mpp-dec \
   -m encoder=mpp-enc \
   -m push=rtmp-client \
-  -p 'source:source{uri=/data/input.mp4;loop=0}' \
+  -p 'source:source{uri=/data/input.mp4;loop=-1}' \
   -p 'encoder:encode{codec=5}' \
   -p 'push:source{url=rtmp://192.168.1.10/live/test;publish=false};timeout{seconds=5;microseconds=0}' \
   -c source@0=decoder \
@@ -811,7 +824,7 @@ LD_LIBRARY_PATH=./build ./build/ffmedia run \
   -m source=ffmpeg-demux \
   -m decoder=aac-dec \
   -m playback=alsa-playback \
-  -p 'source:source{uri=/data/input.m4a;loop=0}' \
+  -p 'source:source{uri=/data/input.m4a;loop=-1}' \
   -p 'playback:device{name=default;layout=0}' \
   -c source@1=decoder \
   -c decoder=playback
@@ -850,7 +863,7 @@ LD_LIBRARY_PATH=./build ./build/ffmedia run \
   -m decoder=mpp-dec \
   -m encoder=mpp-enc \
   -m gb=gb28181-client \
-  -p 'source:source{uri=/data/input.mp4;loop=0}' \
+  -p 'source:source{uri=/data/input.mp4;loop=-1}' \
   -p 'encoder:encode{codec=h264;fps=25;gop=50;bitrate=2048}' \
   -p 'gb:local{user-id=34020000001320000001;user-agent=ffmedia;transport=0;port=5060}' \
   -p 'gb:server{id=34020000002000000001;realm=3402000000;ip=192.168.1.30;port=5060;expiry=3600}' \
@@ -871,7 +884,7 @@ LD_LIBRARY_PATH=./build ./build/ffmedia run \
   -m decoder=mpp-dec \
   -m processor=image-processor \
   -m display=renderer-video \
-  -p 'source:source{uri=/data/input.mp4;loop=0}' \
+  -p 'source:source{uri=/data/input.mp4;loop=-1}' \
   -p 'processor:transform{crop{x=320;y=180;width=1280;height=720};rotation=90};output{width=720;height=1280;format=NV12;compression=linear}' \
   -p 'display:title="processed preview";window{x=0;y=0;width=720;height=1280}' \
   -c source@0=decoder \

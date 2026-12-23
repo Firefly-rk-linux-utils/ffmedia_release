@@ -21,7 +21,8 @@ public:
     /**
      * @description: ModuleFFmpegDemux 的构造函数。
      * @param {const string &} filename     文件、网络流及UVC设备路径。
-     * @param {int} loop            循环读取次数。
+     * @param {int} loop            循环读取次数：0 或 1 只读一遍；
+     *                              N > 1 读 N 遍；负数（如 -1）无限循环。
      * @return {*}
      */
     ModuleFFmpegDemux(const std::string& filename = "", int loop = 1);
@@ -30,7 +31,8 @@ public:
     /**
      * @description: 改变读取对象。此调用应在对象停止时使用。
      * @param {const string &} filename     文件、网络流及UVC设备路径。
-     * @param {int} loop            循环读取次数。
+     * @param {int} loop            循环读取次数：0 或 1 只读一遍；
+     *                              N > 1 读 N 遍；负数（如 -1）无限循环。
      * @return {int}            成功返回 0，失败返回负数。
      */
     int changeSource(const std::string& filename, int loop = 1);

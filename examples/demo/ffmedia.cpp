@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/ff_log.h"
 #include "base/ff_synchronize.hpp"
 #include "base/pixel_fmt.hpp"
 #include "module/base_config.h"
@@ -1046,24 +1047,29 @@ void printRunUsage(const char* program)
         << "      Example: demux@0=decoder\n"
         << "      VideoStack: repeat one input-layout -p block per input;\n"
         << "      layouts and incoming connections are matched in declaration order.\n"
-        << "      --show-params ID[:PATH]\n"
+        << "  --show-params ID[:PATH]\n"
         << "      Print configured parameters and exit before init().\n"
-        << "      --sync MODULE=MODE[:NAME]\n"
+        << "  --sync MODULE=MODE[:NAME]\n"
         << "      Configure module synchronization separately. Without NAME,\n"
         << "      the module gets a private synchronizer; matching NAME shares one.\n"
         << "  -d, --duration SECONDS\n"
         << "      Stop after the duration; zero waits for EOS or a signal.\n"
-        << "      --trace[=MODULE]\n"
+        << "  --trace[=MODULE]\n"
         << "      Enable per-module ModuleMedia::getMetrics statistics\n"
         << "      (all modules by default).\n"
         << "      Use --trace=MODULE; repeat for selected modules.\n"
-        << "      --trace-interval-ms N\n"
+        << "  --trace-interval-ms N\n"
         << "      Periodic trace report interval (default: 1000).\n"
-        << "      --trace-latency FROM=TO\n"
+        << "  --trace-latency FROM=TO\n"
         << "      Enable point-to-point latency statistics only. Repeatable.\n"
-        << "      --trace-local-latency MODULE\n"
+        << "  --trace-local-latency MODULE\n"
         << "      Print local clock latency for the selected module. Repeatable.\n"
         << "      Trace latency skips the first frame of each module as warm-up.\n"
+        << "  --log-level LEVEL\n"
+        << "      Library log level for this run: 0=ERROR 1=WARN 2=INFO\n"
+        << "      3=DEBUG 4=VERBOSE. Overrides FFMEDIA_LOG_LEVEL.\n"
+        << "  --quiet\n"
+        << "      Suppress library logs below ERROR (same as --log-level 0).\n"
         << "  -h, --help\n\n"
         << "Example:\n"
         << "  " << program << " run \\\n"
@@ -1083,6 +1089,8 @@ int parseRunArguments(int argc, char** argv, RunConfig& config,
         OPT_TRACE_INTERVAL_MS = 1003,
         OPT_TRACE_LATENCY = 1004,
         OPT_TRACE_LOCAL_LATENCY = 1005,
+        OPT_LOG_LEVEL = 1006,
+        OPT_QUIET = 1007,
     };
     static const option options[] = {
         {"module", required_argument, nullptr, 'm'},
@@ -1098,6 +1106,8 @@ int parseRunArguments(int argc, char** argv, RunConfig& config,
          OPT_TRACE_LATENCY},
         {"trace-local-latency", required_argument, nullptr,
          OPT_TRACE_LOCAL_LATENCY},
+        {"log-level", required_argument, nullptr, OPT_LOG_LEVEL},
+        {"quiet", no_argument, nullptr, OPT_QUIET},
         {"help", no_argument, nullptr, 'h'},
         {nullptr, 0, nullptr, 0},
     };
@@ -1143,6 +1153,22 @@ int parseRunArguments(int argc, char** argv, RunConfig& config,
                 }
                 break;
             }
+            case OPT_LOG_LEVEL: {
+                errno = 0;
+                char* end = nullptr;
+                const unsigned long value = std::strtoul(optarg, &end, 10);
+                if (errno != 0 || end == optarg || *end != '\0'
+                    || value > LOG_LEVEL_VERBOSE) {
+                    error = "invalid log level: '" + std::string(optarg)
+                            + "' (use 0..4)";
+                    return -EINVAL;
+                }
+                ff_log_level = static_cast<unsigned int>(value);
+                break;
+            }
+            case OPT_QUIET:
+                ff_log_level = LOG_LEVEL_ERROR;
+                break;
             case OPT_SHOW_PARAMS: {
                 ShowTarget target;
                 const int ret = parseShowTarget(optarg, target);
@@ -1534,7 +1560,8 @@ int createModuleInstances(
         const ModuleDescriptor* descriptor = findModuleDescriptor(declaration.type);
         if (!descriptor) {
             std::cerr << "Unknown or disabled module type: '"
-                      << declaration.type << "'\n";
+                      << declaration.type
+                      << "'. Run 'ffmedia modules' to list available types.\n";
             return -ENOENT;
         }
         ModuleInstance instance;
@@ -2049,7 +2076,8 @@ int paramsCommand(int argc, char** argv)
     const std::string type = argv[2];
     const ModuleDescriptor* descriptor = findModuleDescriptor(type);
     if (!descriptor) {
-        std::cerr << "Unknown or disabled module type: '" << type << "'\n";
+        std::cerr << "Unknown or disabled module type: '" << type
+                  << "'. Run 'ffmedia modules' to list available types.\n";
         return 1;
     }
     const std::shared_ptr<ModuleMedia> module = descriptor->factory();

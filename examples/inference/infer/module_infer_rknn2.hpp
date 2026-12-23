@@ -14,7 +14,7 @@ public:
     ModuleInferRKNN2(const std::string& module_name, const std::string& model_path, const std::string& label_path);
     ~ModuleInferRKNN2();
 
-    int setCoremask(int core);
+    int setCoremask(uint32_t core_mask);
 
 protected:
     int initConverter(const ImagePara& input_image_param, const ImagePara& output_image_param);
@@ -36,6 +36,7 @@ private:
     int setModelExtInputMem(int fd, void* addr, size_t size);
     int setModelExtOutputMem(int index, int fd, void* addr, size_t size);
     int setModelIntOutputMem(int index, size_t size);
+    int syncOutputFromDevice();
 
     std::vector<FFTensor> rknnTensorsToFFTensors();
     FFTensorDataType rknnToFFTensorsDataType(rknn_tensor_type type);

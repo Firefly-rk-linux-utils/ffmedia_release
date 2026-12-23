@@ -285,6 +285,12 @@ Buffer 可以立即返回池中，原有数据和元信息随后可能被下一�
 普通内存、视频或音频模块优先调用基类 `initBuffer()`。派生模块需要创建自定义类型、DRM、
 DMA 或设备私有 Buffer 时，可覆盖 `initBuffer()` 并提交自己的输出池：
 
+> 快捷路径：如果只需要指定缓冲"类型"（如 DRM 缓存/非缓存、外部内存），可以直接调用
+> 基类 `initBuffer(VideoBuffer::BUFFER_TYPE buffer_type)`，它会按当前 `buffer_count` 和
+> 输出参数直接创建对应类型的 `VideoBuffer` 池（`ModuleAppSource::init()` 即使用
+> `initBuffer(VideoBuffer::EXTERNAL_BUFFER)`）。只有完全自定义分配逻辑时才需要
+> 覆盖 `initBuffer()` 写下面的完整示例。
+
 ```cpp
 #include <ffmedia/ffmedia.hpp>
 

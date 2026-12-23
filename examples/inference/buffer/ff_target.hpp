@@ -31,6 +31,9 @@ public:
     std::string label;
     int track_id = -1;
     std::vector<FFRect> tracks;
+
+    /** Instance mask cropped to this rectangle (width*height), non-zero = silhouette. */
+    std::vector<uint8_t> mask;
 };
 
 }  // namespace FFMedia

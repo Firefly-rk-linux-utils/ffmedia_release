@@ -312,7 +312,9 @@ public:
     bool setImageRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 
     /**
-     * @description: 设置图层显示模式，该接口应在对象初始化前调用。
+     * @description: 设置图层显示模式，建议在对象初始化前调用。运行期也可切换，
+     *               但切出单窗口模式时会删除已导入的 FB，画面布局切换应在
+     *               停止状态下进行。
      * @param {PLANE_DISPLAY_MODE} mode 显示模式。
      * @return {int}                    成功返回0。
      */

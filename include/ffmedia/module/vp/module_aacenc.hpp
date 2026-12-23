@@ -75,6 +75,9 @@ public:
     void setEldSbr(int _eld_sbr);
     int getEldSbr();
     void setVbr(int _vbr);
+    /** Correctly spelled alias of gerVbr(); gerVbr() is kept for
+     *  backward compatibility with published SDK releases. */
+    int getVbr();
     int gerVbr();
 
 protected:

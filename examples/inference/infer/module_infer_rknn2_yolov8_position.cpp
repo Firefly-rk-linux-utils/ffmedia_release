@@ -86,21 +86,33 @@ void ModuleInferRKNN2Yolov8Position::postprocess(const std::vector<FFTensor>& ou
         grid_h = output_tensors[i].shape[2];  // app_ctx->output_attrs[box_idx].dims[2];
         grid_w = output_tensors[i].shape[3];
         stride = model_in_h / grid_h;
+        // Score channels follow the tensor contract (65 = 64 DFL + 1 class
+        // for pose models). Scanning _labels.size() channels on a single
+        // class model reads past the tensor and floods NMS with garbage
+        // candidates, stalling the whole pipeline.
+        const int class_count = std::min<int>(output_tensors[i].shape[1] - 64,
+                                              _labels.size());
+        if (class_count <= 0) {
+            ff_error_m("Invalid YOLOv8 pose output channels: %d\n",
+                       output_tensors[i].shape[1]);
+            return;
+        }
         if (output_tensors[0].type == FFTensorDataType::INT8) {
             validCount += processI8((int8_t*)output_tensors[i].data, grid_h, grid_w, stride, filterBoxes, objProbs,
-                                    classId, _conf_threshold, output_tensors[i].qnt_info.zero_point, output_tensors[i].qnt_info.scale, index);
+                                    classId, _conf_threshold, class_count,
+                                    output_tensors[i].qnt_info.zero_point, output_tensors[i].qnt_info.scale, index);
         } else {
             validCount += processFp32((float*)output_tensors[i].data, grid_h, grid_w, stride, filterBoxes, objProbs,
-                                      classId, _conf_threshold, output_tensors[i].qnt_info.zero_point, output_tensors[i].qnt_info.scale, index);
+                                      classId, _conf_threshold, class_count,
+                                      output_tensors[i].qnt_info.zero_point, output_tensors[i].qnt_info.scale, index);
         }
         index += grid_h * grid_w;
     }
 
     // no object detect
-    if (validCount <= 0) {
-        ff_info_m("No valid object detected.\n");
+    if (validCount <= 0)
         return;
-    }
+
     std::vector<int> indexArray;
     for (int i = 0; i < validCount; ++i) {
         indexArray.push_back(i);
@@ -161,16 +173,16 @@ void ModuleInferRKNN2Yolov8Position::postprocess(const std::vector<FFTensor>& ou
 
 int ModuleInferRKNN2Yolov8Position::processI8(int8_t* input, int grid_h, int grid_w, int stride,
                                               std::vector<float>& boxes, std::vector<float>& boxScores, std::vector<int>& classId, float threshold,
-                                              int32_t zp, float scale, int index)
+                                              int class_count, int32_t zp, float scale, int index)
 {
     constexpr int input_loc_len = 64;
-    // int tensor_len = input_loc_len + _labels.size();
+    // int tensor_len = input_loc_len + class_count;
     int validCount = 0;
 
     int8_t thres_i8 = qnt_f32_to_affine(unsigmoid(threshold), zp, scale);
     for (int h = 0; h < grid_h; h++) {
         for (int w = 0; w < grid_w; w++) {
-            for (size_t a = 0; a < _labels.size(); a++) {
+            for (int a = 0; a < class_count; a++) {
                 if (input[(input_loc_len + a) * grid_w * grid_h + h * grid_w + w] >= thres_i8) {  //[1,tensor_len,grid_h,grid_w]
                     float box_conf_f32 = sigmoid(deqnt_affine_to_f32(input[(input_loc_len + a) * grid_w * grid_h + h * grid_w + w],
                                                                      zp, scale));
@@ -217,15 +229,15 @@ int ModuleInferRKNN2Yolov8Position::processI8(int8_t* input, int grid_h, int gri
 
 int ModuleInferRKNN2Yolov8Position::processFp32(float* input, int grid_h, int grid_w, int stride,
                                                 std::vector<float>& boxes, std::vector<float>& boxScores, std::vector<int>& classId, float threshold,
-                                                int32_t zp, float scale, int index)
+                                                int class_count, int32_t zp, float scale, int index)
 {
     constexpr int input_loc_len = 64;
-    // int tensor_len = input_loc_len + _labels.size();
+    // int tensor_len = input_loc_len + class_count;
     int validCount = 0;
     float thres_fp = unsigmoid(threshold);
     for (int h = 0; h < grid_h; h++) {
         for (int w = 0; w < grid_w; w++) {
-            for (size_t a = 0; a < _labels.size(); a++) {
+            for (int a = 0; a < class_count; a++) {
                 if (input[(input_loc_len + a) * grid_w * grid_h + h * grid_w + w] >= thres_fp) {  //[1,tensor_len,grid_h,grid_w]
                     float box_conf_f32 = sigmoid(input[(input_loc_len + a) * grid_w * grid_h + h * grid_w + w]);
                     float loc[input_loc_len];

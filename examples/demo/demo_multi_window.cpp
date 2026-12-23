@@ -28,6 +28,10 @@ static int mygetch(void)
 
 int main(int argc, char** argv)
 {
+    // ./demo_multi_window [rtsp_url]
+    const char* rtsp_url = argc > 1 ? argv[1]
+                                    : "rtsp://192.168.1.10:554/av_stream";
+
     int ret;
     shared_ptr<ModuleRtspClient> rtsp_c = NULL;
     shared_ptr<ModuleMppDec> dec = NULL;
@@ -35,7 +39,7 @@ int main(int argc, char** argv)
     ImagePara input_para;
 
     // 1. rtsp client module
-    rtsp_c = make_shared<ModuleRtspClient>("rtsp://admin:firefly123@168.168.2.99:554/av_stream");
+    rtsp_c = make_shared<ModuleRtspClient>(rtsp_url);
     ret = rtsp_c->init();
     if (ret < 0) {
         ff_error("rtsp client init failed\n");

@@ -86,6 +86,7 @@ int ModuleInferRKNN2::infer(const std::shared_ptr<MediaBuffer>& input_buffer, st
         return ret;
     }
     output_tensors = _output_tensors;
+    syncOutputFromDevice();
     return 0;
 }
 
@@ -151,29 +152,24 @@ std::vector<FFTensor> ModuleInferRKNN2::rknnTensorsToFFTensors()
     return tensors;
 }
 
-int ModuleInferRKNN2::setCoremask(int core)
+int ModuleInferRKNN2::setCoremask(uint32_t core_mask_value)
 {
     if (!_ctx) {
         ff_error_m("model has not been initialized\n");
         return -1;
     }
-    if (core < 0)
-        return -1;
 
-    // set core mask
-    rknn_core_mask core_mask = RKNN_NPU_CORE_AUTO;
-    switch (core % 3) {
-        case 0:
-            core_mask = RKNN_NPU_CORE_0;
-            break;
-        case 1:
-            core_mask = RKNN_NPU_CORE_1;
-            break;
-        case 2:
-            core_mask = RKNN_NPU_CORE_2;
-            break;
+    // The configuration uses the same bitmask semantics as RKNN3:
+    // 0=automatic scheduling, or a non-zero combination of NPU core bits.
+    if (core_mask_value != 0u && core_mask_value != 1u
+        && core_mask_value != 2u && core_mask_value != 4u
+        && core_mask_value != 3u && core_mask_value != 7u
+        && core_mask_value != 0xffffu) {
+        ff_error_m("invalid RKNN2 core mask: 0x%x\n", core_mask_value);
+        return -1;
     }
 
+    const rknn_core_mask core_mask = static_cast<rknn_core_mask>(core_mask_value);
     int ret = rknn_set_core_mask(_ctx, core_mask);
     if (ret < 0) {
         ff_error_m("set core mask fail! ret =%d\n", ret);
@@ -323,6 +319,7 @@ int ModuleInferRKNN2::initModelBuffer()
 
     auto output_image_param = ImagePara(_width, _height, _input_attr.w_stride, _height, V4L2_PIX_FMT_RGB24);
 
+#define FF_USE_RKNN_INTERNAL_MEM
 #ifdef FF_USE_RKNN_INTERNAL_MEM
     ret = setModelIntInputMem(_input_attr.size_with_stride);
     if (ret < 0) {
@@ -401,7 +398,7 @@ int ModuleInferRKNN2::setModelIntInputMem(size_t size)
 
 int ModuleInferRKNN2::setModelIntOutputMem(int index, size_t size)
 {
-    rknn_tensor_mem* output_mem = rknn_create_mem2(_ctx, size, RKNN_FLAG_MEMORY_NON_CACHEABLE);
+    rknn_tensor_mem* output_mem = rknn_create_mem2(_ctx, size, RKNN_FLAG_MEMORY_CACHEABLE);
     if (output_mem == nullptr)
         return -1;
     int ret = rknn_set_io_mem(_ctx, output_mem, &_output_attrs[index]);
@@ -412,6 +409,22 @@ int ModuleInferRKNN2::setModelIntOutputMem(int index, size_t size)
     _output_mems[index] = output_mem;
     return ret;
 }
+
+int ModuleInferRKNN2::syncOutputFromDevice()
+{
+    if (!_ctx)
+        return 0;
+    for (auto* output_mem : _output_mems) {
+        if (output_mem) {
+            const int ret = rknn_mem_sync(_ctx, output_mem,
+                                          RKNN_MEMORY_SYNC_FROM_DEVICE);
+            if (ret < 0)
+                return ret;
+        }
+    }
+    return 0;
+}
+
 
 int ModuleInferRKNN2::setModelExtOutputMem(int index, int fd, void* addr, size_t size)
 {
